@@ -19,6 +19,11 @@ from ..models import (
     WhatsAppMessageDirection, WhatsAppMessageStatus,
     WhatsAppBroadcast, WhatsAppBroadcastRecipient,
 )
+from ..services.idempotency_service import (
+    AcceptResult,
+    InboundPersistError,
+    idempotency_service,
+)
 from ..config import settings
 from ..services import WhatsAppService
 
@@ -124,20 +129,85 @@ async def receive_webhook(
                 
                 # Handle different types of updates
                 if "messages" in value:
-                    # Primary path: Celery worker (original behaviour).
-                    # Fallback: inline only if queue dispatch fails (no worker / local dev).
-                    _dispatch_whatsapp_incoming(value, background_tasks)
-                    
+                    await accept_and_dispatch_whatsapp_incoming(
+                        value, db, background_tasks
+                    )
+
                 if "statuses" in value:
                     # Message status update (sent, delivered, read)
                     await process_status_updates(value, db)
         
         return {"status": "ok"}
-        
+
+    except InboundPersistError as e:
+        logger.error("[WHATSAPP WEBHOOK] Durable inbound persist failed: %s", e)
+        raise HTTPException(
+            status_code=503,
+            detail="Inbound message persist failed",
+        ) from e
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"[WHATSAPP WEBHOOK] Error processing webhook: {e}")
-        # Always return 200 to prevent Meta from retrying
-        return {"status": "error", "message": str(e)}
+        raise HTTPException(status_code=500, detail="Webhook processing failed") from e
+
+
+async def _resolve_whatsapp_owner_user_id(
+    db: AsyncSession, phone_number_id: Optional[str]
+) -> Optional[uuid.UUID]:
+    """Resolve tenant user_id for the WhatsApp Business phone_number_id."""
+    if not phone_number_id:
+        return None
+    result = await db.execute(
+        select(Connection).filter(
+            Connection.platform == "whatsapp",
+            Connection.status == "active",
+        )
+    )
+    for conn in result.scalars().all():
+        config = conn.config or {}
+        if config.get("phone_number_id") == phone_number_id:
+            return conn.user_id
+    return None
+
+
+async def accept_and_dispatch_whatsapp_incoming(
+    value: dict,
+    db: AsyncSession,
+    background_tasks: Optional[BackgroundTasks],
+) -> None:
+    """Persist inbound wamids before ACK; enqueue processing only for new accepts."""
+    metadata = value.get("metadata", {})
+    phone_number_id = metadata.get("phone_number_id") or ""
+    owner_user_id = await _resolve_whatsapp_owner_user_id(db, phone_number_id)
+
+    should_dispatch = False
+    for msg in value.get("messages", []):
+        wamid = msg.get("id")
+        if not wamid or not owner_user_id:
+            continue
+        ts = msg.get("timestamp")
+        try:
+            received_at = (
+                datetime.utcfromtimestamp(int(ts)) if ts is not None else datetime.utcnow()
+            )
+        except (TypeError, ValueError, OSError):
+            received_at = datetime.utcnow()
+        payload_ref = f"wa:{phone_number_id}:{wamid}"
+
+        accept = await idempotency_service.accept_inbound_message(
+            db,
+            user_id=owner_user_id,
+            phone_number_id=phone_number_id,
+            wa_message_id=wamid,
+            payload_ref=payload_ref,
+            received_at=received_at,
+        )
+        if accept == AcceptResult.created:
+            should_dispatch = True
+
+    if should_dispatch:
+        _dispatch_whatsapp_incoming(value, background_tasks)
 
 
 def _dispatch_whatsapp_incoming(value: dict, background_tasks: Optional[BackgroundTasks]) -> None:

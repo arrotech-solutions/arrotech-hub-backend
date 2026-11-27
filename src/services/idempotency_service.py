@@ -34,6 +34,16 @@ class ClaimResult(str, Enum):
     STALE_RETRY = "stale_retry"            # Previous attempt is stale — caller should retry
 
 
+class AcceptResult(str, Enum):
+    """Outcome of durable inbound webhook accept (persist-before-ACK)."""
+    created = "created"
+    duplicate = "duplicate"
+
+
+class InboundPersistError(Exception):
+    """Raised when durable inbound accept cannot be committed."""
+
+
 class IdempotencyService:
     """Atomic idempotency guards for WhatsApp webhook side effects.
 
@@ -46,6 +56,54 @@ class IdempotencyService:
         6. mark_completed() → after all processing finishes
         On error: mark_failed() → allows retry on next attempt
     """
+
+    async def accept_inbound_message(
+        self,
+        db: AsyncSession,
+        *,
+        user_id,
+        phone_number_id: str,
+        wa_message_id: str,
+        payload_ref: str,
+        received_at: datetime,
+    ) -> AcceptResult:
+        """Durably accept an inbound WhatsApp message before webhook HTTP ACK.
+
+        Inserts a row keyed by (user_id, whatsapp_message_id). A duplicate wamid
+        returns ``AcceptResult.duplicate`` without mutating the existing row.
+        """
+        from ..models import ProcessedWebhookMessage
+
+        try:
+            from sqlalchemy.dialects.postgresql import insert as pg_insert
+
+            stmt = (
+                pg_insert(ProcessedWebhookMessage)
+                .values(
+                    id=uuid.uuid4(),
+                    user_id=user_id,
+                    whatsapp_message_id=wa_message_id,
+                    processing_status="pending",
+                    phone_number_id=phone_number_id,
+                    payload_ref=payload_ref,
+                    received_at=received_at,
+                )
+                .on_conflict_do_nothing(constraint="uq_processed_user_wa_msg")
+            )
+            result = await db.execute(stmt)
+            await db.commit()
+
+            if result.rowcount == 1:
+                return AcceptResult.created
+            return AcceptResult.duplicate
+        except Exception as exc:
+            await db.rollback()
+            logger.error(
+                "[IDEMPOTENCY] accept_inbound_message failed for %s: %s",
+                wa_message_id,
+                exc,
+            )
+            raise InboundPersistError(str(exc)) from exc
 
     async def claim_message(
         self,
@@ -103,6 +161,16 @@ class IdempotencyService:
             # NULL or 'completed' → already done
             if status is None or status == "completed":
                 return ClaimResult.ALREADY_COMPLETED
+
+            # Durable accept (pending) → worker may begin processing
+            if status == "pending":
+                row.processing_status = "started"
+                await db.commit()
+                logger.info(
+                    "[IDEMPOTENCY] Claimed pending inbound message %s",
+                    wa_message_id,
+                )
+                return ClaimResult.CLAIMED
 
             # 'failed' → allow retry by resetting to 'started'
             if status == "failed":

@@ -2125,9 +2125,14 @@ class ProcessedWebhookMessage(Base):
     # What happened: 'completed', 'order_created', 'auto_reply', 'skipped'
     processing_result = Column(String(32), nullable=True)
 
-    # Two-phase processing lifecycle: 'started' → 'completed' | 'failed'
-    # NULL is treated as 'completed' for backward compatibility.
+    # Two-phase processing lifecycle: 'pending' (durable accept) → 'started'
+    # → 'completed' | 'failed'. NULL is treated as 'completed' for backward compat.
     processing_status = Column(String(16), nullable=True, default="started")
+
+    # Durable webhook accept metadata (Track A — persist-before-ACK)
+    phone_number_id = Column(String(64), nullable=True)
+    payload_ref = Column(String(256), nullable=True)
+    received_at = Column(DateTime(timezone=True), nullable=True)
 
     # When processing finished (set on status → 'completed')
     completed_at = Column(DateTime(timezone=True), nullable=True)
