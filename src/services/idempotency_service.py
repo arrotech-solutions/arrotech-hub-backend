@@ -66,6 +66,7 @@ class IdempotencyService:
         wa_message_id: str,
         payload_ref: str,
         received_at: datetime,
+        sender_wa_id: Optional[str] = None,
     ) -> AcceptResult:
         """Durably accept an inbound WhatsApp message before webhook HTTP ACK.
 
@@ -73,9 +74,16 @@ class IdempotencyService:
         returns ``AcceptResult.duplicate`` without mutating the existing row.
         """
         from ..models import ProcessedWebhookMessage
+        from .whatsapp_conversation_fifo import next_conversation_sequence
 
         try:
             from sqlalchemy.dialects.postgresql import insert as pg_insert
+
+            sequence = None
+            if sender_wa_id:
+                sequence = await next_conversation_sequence(
+                    db, user_id, phone_number_id, sender_wa_id
+                )
 
             stmt = (
                 pg_insert(ProcessedWebhookMessage)
@@ -85,6 +93,8 @@ class IdempotencyService:
                     whatsapp_message_id=wa_message_id,
                     processing_status="pending",
                     phone_number_id=phone_number_id,
+                    sender_wa_id=sender_wa_id,
+                    conversation_sequence=sequence,
                     payload_ref=payload_ref,
                     received_at=received_at,
                 )

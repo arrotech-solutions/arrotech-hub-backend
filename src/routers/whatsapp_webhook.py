@@ -200,6 +200,7 @@ async def accept_and_dispatch_whatsapp_incoming(
             received_at = datetime.now(dt_timezone.utc)
         payload_ref = f"wa:{phone_number_id}:{wamid}"
 
+        sender_wa_id = msg.get("from") or ""
         accept = await idempotency_service.accept_inbound_message(
             db,
             user_id=owner_user_id,
@@ -207,6 +208,7 @@ async def accept_and_dispatch_whatsapp_incoming(
             wa_message_id=wamid,
             payload_ref=payload_ref,
             received_at=received_at,
+            sender_wa_id=sender_wa_id or None,
         )
         if accept == AcceptResult.created:
             should_dispatch = True
@@ -270,7 +272,12 @@ async def _process_whatsapp_payload_inline(value: dict) -> None:
             logger.error(f"[WHATSAPP WEBHOOK] Inline processing error: {e}", exc_info=True)
 
 
-async def process_incoming_messages(value: dict, db: AsyncSession, background_tasks: Optional[BackgroundTasks] = None):
+async def process_incoming_messages(
+    value: dict,
+    db: AsyncSession,
+    background_tasks: Optional[BackgroundTasks] = None,
+    lease_owner: Optional[str] = None,
+):
     """Process incoming WhatsApp messages."""
     
     messages = value.get("messages", [])
@@ -327,6 +334,7 @@ async def process_incoming_messages(value: dict, db: AsyncSession, background_ta
                                 existing_row.contact_id,
                                 existing_row.id,
                                 True,
+                                lease_owner,
                             )
                         else:
                             await background_process_message(
@@ -334,6 +342,7 @@ async def process_incoming_messages(value: dict, db: AsyncSession, background_ta
                                 existing_row.contact_id,
                                 existing_row.id,
                                 True,
+                                lease_owner,
                             )
                     else:
                         logger.info(
@@ -841,11 +850,19 @@ async def process_incoming_messages(value: dict, db: AsyncSession, background_ta
                     background_process_message,
                     owner_user_id,
                     contact.id,
-                    message.id
+                    message.id,
+                    False,
+                    lease_owner,
                 )
             else:
                 # If no background_tasks (e.g. running inside Celery), await directly
-                await background_process_message(owner_user_id, contact.id, message.id)
+                await background_process_message(
+                    owner_user_id,
+                    contact.id,
+                    message.id,
+                    False,
+                    lease_owner,
+                )
             
         except Exception as e:
             logger.error(f"[WHATSAPP WEBHOOK] Error processing message: {e}")
@@ -856,10 +873,13 @@ async def background_process_message(
     contact_id: uuid.UUID,
     message_id: uuid.UUID,
     already_claimed: bool = False,
+    lease_owner: Optional[str] = None,
 ):
     """Process auto-reply and workflow triggers in the background with a fresh DB session."""
     session_maker = get_session_maker()
     meta_message_id = ""  # Meta's wam.xxx message ID, threaded to downstream ops
+    conv_key_for_lease: Optional[str] = None
+    fifo_owner_for_lease: Optional[str] = None
     async with session_maker() as db:
         try:
             # ── RLS: set tenant context for this background session ──
@@ -877,6 +897,64 @@ async def background_process_message(
                 return
 
             meta_message_id = message.whatsapp_message_id or ""
+
+            if meta_message_id:
+                from ..models import ProcessedWebhookMessage
+                from ..services.whatsapp_conversation_fifo import (
+                    conversation_key,
+                    evaluate_fifo_gate,
+                    make_worker_owner,
+                )
+
+                sender_wa_id = (contact.phone_number or message.from_number or "").strip()
+                phone_number_id = ""
+                pw_row = (
+                    await db.execute(
+                        select(ProcessedWebhookMessage).where(
+                            ProcessedWebhookMessage.user_id == user_id,
+                            ProcessedWebhookMessage.whatsapp_message_id == meta_message_id,
+                        )
+                    )
+                ).scalar_one_or_none()
+                if pw_row and pw_row.phone_number_id:
+                    phone_number_id = pw_row.phone_number_id
+                if not phone_number_id:
+                    try:
+                        from ..models import Connection
+
+                        conn_res = await db.execute(
+                            select(Connection).filter(
+                                Connection.user_id == user_id,
+                                Connection.platform == "whatsapp",
+                                Connection.status == "active",
+                            )
+                        )
+                        conn = conn_res.scalars().first()
+                        if conn and conn.config:
+                            phone_number_id = conn.config.get("phone_number_id") or ""
+                    except Exception:
+                        pass
+
+                if sender_wa_id and phone_number_id:
+                    fifo_owner_for_lease = lease_owner or make_worker_owner()
+                    conv_key_for_lease = conversation_key(
+                        user_id, phone_number_id, sender_wa_id
+                    )
+                    gate = await evaluate_fifo_gate(
+                        db,
+                        user_id=user_id,
+                        phone_number_id=phone_number_id,
+                        sender_wa_id=sender_wa_id,
+                        wa_message_id=meta_message_id,
+                        owner=fifo_owner_for_lease,
+                    )
+                    if not gate.proceed:
+                        logger.info(
+                            "[WHATSAPP WEBHOOK BG] FIFO defer %s (%s)",
+                            meta_message_id,
+                            gate.reason,
+                        )
+                        return
 
             # ── Idempotency Layer 2: two-phase claim prevents duplicate processing ──
             # Phase 1: INSERT with processing_status='started' (or skip if already
@@ -1123,6 +1201,11 @@ async def background_process_message(
                     )
                 except Exception:
                     pass
+        finally:
+            if conv_key_for_lease and fifo_owner_for_lease:
+                from ..services.whatsapp_conversation_fifo import release_lease
+
+                await release_lease(conv_key_for_lease, fifo_owner_for_lease)
 
 
 async def _update_broadcast_recipient_status(

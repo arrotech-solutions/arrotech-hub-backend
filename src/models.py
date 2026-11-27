@@ -7,7 +7,7 @@ from enum import Enum
 from typing import Any, Dict, List, Optional
 
 from pydantic import BaseModel
-from sqlalchemy import JSON, Boolean, Column, DateTime, Index, Numeric, Float
+from sqlalchemy import JSON, BigInteger, Boolean, Column, DateTime, Index, Numeric, Float
 from sqlalchemy import Enum as SQLEnum
 from sqlalchemy import ForeignKey, Integer, String, Text, UniqueConstraint
 from sqlalchemy.dialects.postgresql import UUID as PG_UUID
@@ -2132,6 +2132,8 @@ class ProcessedWebhookMessage(Base):
 
     # Durable webhook accept metadata (Track A — persist-before-ACK)
     phone_number_id = Column(String(64), nullable=True)
+    sender_wa_id = Column(String(32), nullable=True)
+    conversation_sequence = Column(BigInteger, nullable=True)
     payload_ref = Column(String(256), nullable=True)
     received_at = Column(DateTime(timezone=True), nullable=True)
 

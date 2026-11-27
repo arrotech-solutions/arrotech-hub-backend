@@ -62,9 +62,15 @@ def process_whatsapp_message_task(self, payload: Dict[str, Any], user_id: str = 
         from src.database import system_session
         from src.routers.whatsapp_webhook import process_incoming_messages
 
+        lease_owner = f"celery:{self.request.id}"
         async with system_session() as db:
             try:
-                await process_incoming_messages(payload, db, background_tasks=None)
+                await process_incoming_messages(
+                    payload,
+                    db,
+                    background_tasks=None,
+                    lease_owner=lease_owner,
+                )
             except Exception as e:
                 logger.error(f"[CeleryWebhook] WhatsApp processing error: {e}")
                 raise
