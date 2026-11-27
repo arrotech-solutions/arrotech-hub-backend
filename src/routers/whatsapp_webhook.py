@@ -13,7 +13,7 @@ from sqlalchemy.orm import selectinload
 from typing import Optional
 import uuid
 
-from ..database import get_db, get_session_maker
+from ..database import get_db, get_session_maker, set_rls_bypass
 from ..models import (
     User, Connection, WhatsAppContact, WhatsAppMessage,
     WhatsAppMessageDirection, WhatsAppMessageStatus,
@@ -78,6 +78,7 @@ async def receive_webhook(
     Receive incoming WhatsApp messages and status updates.
     This is where all the magic happens for auto-reply!
     """
+    await set_rls_bypass(db)
     try:
         raw_body = await request.body()
         signature_header = request.headers.get("X-Hub-Signature-256", "")
@@ -187,12 +188,16 @@ async def accept_and_dispatch_whatsapp_incoming(
         if not wamid or not owner_user_id:
             continue
         ts = msg.get("timestamp")
+        from datetime import timezone as dt_timezone
+
         try:
             received_at = (
-                datetime.utcfromtimestamp(int(ts)) if ts is not None else datetime.utcnow()
+                datetime.fromtimestamp(int(ts), tz=dt_timezone.utc)
+                if ts is not None
+                else datetime.now(dt_timezone.utc)
             )
         except (TypeError, ValueError, OSError):
-            received_at = datetime.utcnow()
+            received_at = datetime.now(dt_timezone.utc)
         payload_ref = f"wa:{phone_number_id}:{wamid}"
 
         accept = await idempotency_service.accept_inbound_message(
@@ -204,6 +209,10 @@ async def accept_and_dispatch_whatsapp_incoming(
             received_at=received_at,
         )
         if accept == AcceptResult.created:
+            should_dispatch = True
+        elif accept == AcceptResult.duplicate and await idempotency_service.inbound_needs_processing_wakeup(
+            db, owner_user_id, wamid
+        ):
             should_dispatch = True
 
     if should_dispatch:

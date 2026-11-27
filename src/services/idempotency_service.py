@@ -105,6 +105,59 @@ class IdempotencyService:
             )
             raise InboundPersistError(str(exc)) from exc
 
+    async def inbound_needs_processing_wakeup(
+        self,
+        db: AsyncSession,
+        user_id,
+        wa_message_id: str,
+    ) -> bool:
+        """True when durable accept exists but processing has not started yet."""
+        from ..models import ProcessedWebhookMessage
+
+        result = await db.execute(
+            select(ProcessedWebhookMessage.processing_status).where(
+                and_(
+                    ProcessedWebhookMessage.user_id == user_id,
+                    ProcessedWebhookMessage.whatsapp_message_id == wa_message_id,
+                )
+            )
+        )
+        status = result.scalar_one_or_none()
+        return status == "pending"
+
+    async def _try_claim_pending_status(
+        self,
+        db: AsyncSession,
+        user_id,
+        wa_message_id: str,
+    ) -> bool:
+        """Atomically transition pending → started. Returns True if this worker won."""
+        from ..models import ProcessedWebhookMessage
+
+        stmt = (
+            update(ProcessedWebhookMessage)
+            .where(
+                and_(
+                    ProcessedWebhookMessage.user_id == user_id,
+                    ProcessedWebhookMessage.whatsapp_message_id == wa_message_id,
+                    ProcessedWebhookMessage.processing_status == "pending",
+                )
+            )
+            .values(
+                processing_status="started",
+                created_at=datetime.utcnow(),
+            )
+        )
+        result = await db.execute(stmt)
+        if result.rowcount == 1:
+            await db.commit()
+            logger.info(
+                "[IDEMPOTENCY] Atomically claimed pending message %s",
+                wa_message_id,
+            )
+            return True
+        return False
+
     async def claim_message(
         self,
         db: AsyncSession,
@@ -142,6 +195,9 @@ class IdempotencyService:
                 # Fresh claim — this worker owns processing
                 return ClaimResult.CLAIMED
 
+            if await self._try_claim_pending_status(db, user_id, wa_message_id):
+                return ClaimResult.CLAIMED
+
             # Row already exists — check its status
             existing = await db.execute(
                 select(ProcessedWebhookMessage).where(
@@ -162,15 +218,8 @@ class IdempotencyService:
             if status is None or status == "completed":
                 return ClaimResult.ALREADY_COMPLETED
 
-            # Durable accept (pending) → worker may begin processing
             if status == "pending":
-                row.processing_status = "started"
-                await db.commit()
-                logger.info(
-                    "[IDEMPOTENCY] Claimed pending inbound message %s",
-                    wa_message_id,
-                )
-                return ClaimResult.CLAIMED
+                return ClaimResult.ALREADY_IN_PROGRESS
 
             # 'failed' → allow retry by resetting to 'started'
             if status == "failed":

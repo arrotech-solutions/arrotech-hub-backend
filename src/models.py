@@ -2101,8 +2101,9 @@ class ProcessedWebhookMessage(Base):
     Prevents duplicate processing when the same message is delivered
     multiple times (Meta retries, Celery redelivery, concurrent workers).
 
-    Two-phase lifecycle:
-      1. INSERT with processing_status='started' (claim the message)
+    Lifecycle:
+      0. Durable webhook accept: processing_status='pending' (persist-before-ACK)
+      1. Worker claim: 'pending' → 'started' (or INSERT 'started' on legacy paths)
       2. UPDATE to 'completed' after all side effects finish, or 'failed' on error
 
     The UNIQUE constraint on (user_id, whatsapp_message_id) provides
