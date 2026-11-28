@@ -907,6 +907,7 @@ async def background_process_message(
                 return
 
             meta_message_id = message.whatsapp_message_id or ""
+            fifo_gate_passed = False
 
             if meta_message_id:
                 from ..services.whatsapp_conversation_fifo import (
@@ -959,6 +960,7 @@ async def background_process_message(
                         gate.reason,
                     )
                     return
+                fifo_gate_passed = True
                 if auth_phone and auth_sender:
                     conv_key_for_lease = conversation_key(
                         user_id, auth_phone, auth_sender
@@ -989,7 +991,11 @@ async def background_process_message(
                 try:
                     from ..services.idempotency_service import idempotency_service, ClaimResult
                     claim = await idempotency_service.claim_message(
-                        db, user_id, meta_message_id, lease_owner=fifo_owner_for_lease
+                        db,
+                        user_id,
+                        meta_message_id,
+                        lease_owner=fifo_owner_for_lease,
+                        fifo_gate_passed=fifo_gate_passed,
                     )
                     if claim == ClaimResult.ALREADY_COMPLETED:
                         logger.info(

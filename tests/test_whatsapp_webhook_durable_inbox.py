@@ -262,14 +262,18 @@ async def test_claim_pending_is_atomic_single_winner(db_session, test_user):
         payload_ref="wa:pn:wamid",
         received_at=datetime.now(timezone.utc),
     )
-    first = await idempotency_service.claim_message(db_session, test_user.id, wamid)
+    first = await idempotency_service.claim_message(
+        db_session, test_user.id, wamid, fifo_gate_passed=True
+    )
     second = await idempotency_service.claim_message(db_session, test_user.id, wamid)
     assert first == ClaimResult.CLAIMED
     assert second == ClaimResult.ALREADY_IN_PROGRESS
 
 
 @pytest.mark.asyncio
-async def test_stale_pending_redispatched_by_recovery_sweep(db_session, test_user):
+async def test_stale_pending_redispatched_by_recovery_sweep(
+    db_session, test_user, lease_redis
+):
     """Recovery poller re-enqueues durable accepts left pending past lease TTL."""
     from src.services.idempotency_service import STALE_THRESHOLD_SECONDS
     from src.services.whatsapp_inbound_recovery import requeue_stale_inbound_events
@@ -316,7 +320,7 @@ async def test_stale_pending_redispatched_by_recovery_sweep(db_session, test_use
 
 
 @pytest.mark.asyncio
-async def test_max_recovery_attempts_dead_letters(db_session, test_user):
+async def test_max_recovery_attempts_dead_letters(db_session, test_user, lease_redis):
     from src.services.whatsapp_inbound_recovery import (
         MAX_INBOUND_RECOVERY_ATTEMPTS,
         requeue_stale_inbound_events,
@@ -432,27 +436,24 @@ async def test_recovery_skips_pending_when_fifo_lease_held(
 
 
 @pytest.mark.asyncio
-async def test_recovery_skips_when_fifo_lease_held(
-    db_session, test_user, lease_redis
-):
-    """Started rows are not stolen while another owner holds the FIFO lease."""
-    from src.services.idempotency_service import STALE_THRESHOLD_SECONDS, ClaimResult
-    from src.services.whatsapp_inbound_recovery import requeue_stale_inbound_events
-    from src.services.whatsapp_conversation_fifo import acquire_lease, conversation_key
+async def test_claim_without_fifo_gate_leaves_pending(db_session, test_user):
+    """Duplicate delivery must not pending→started before FIFO gate."""
+    from src.services.idempotency_service import ClaimResult
 
-    wamid = "wamid.LEASE_BLOCK"
-    phone_number_id = "9033"
-    sender = "254711122233"
+    wamid = "wamid.NOGATE1"
     await idempotency_service.accept_inbound_message(
         db_session,
         user_id=test_user.id,
-        phone_number_id=phone_number_id,
-        sender_wa_id=sender,
+        phone_number_id="pn",
+        sender_wa_id="254711122233",
         wa_message_id=wamid,
-        payload_ref=f"wa:{phone_number_id}:{wamid}",
+        payload_ref="wa:pn:wamid",
         received_at=datetime.now(timezone.utc),
     )
-    assert await idempotency_service.claim_message(db_session, test_user.id, wamid) == ClaimResult.CLAIMED
+    assert (
+        await idempotency_service.claim_message(db_session, test_user.id, wamid)
+        == ClaimResult.ALREADY_IN_PROGRESS
+    )
     row = (
         await db_session.execute(
             select(ProcessedWebhookMessage).where(
@@ -460,12 +461,45 @@ async def test_recovery_skips_when_fifo_lease_held(
             )
         )
     ).scalar_one()
-    stale_at = datetime.now(timezone.utc) - timedelta(
+    assert row.processing_status == "pending"
+    assert (
+        await idempotency_service.claim_message(
+            db_session, test_user.id, wamid, fifo_gate_passed=True
+        )
+        == ClaimResult.CLAIMED
+    )
+
+
+async def test_recovery_skips_when_fifo_lease_held(
+    db_session, test_user, lease_redis
+):
+    """Stale pending rows are not redispatched while another owner holds the lease."""
+    from src.services.idempotency_service import STALE_THRESHOLD_SECONDS
+    from src.services.whatsapp_inbound_recovery import requeue_stale_inbound_events
+    from src.services.whatsapp_conversation_fifo import acquire_lease, conversation_key
+
+    wamid = "wamid.LEASE_BLOCK"
+    phone_number_id = "9033"
+    sender = "254711122233"
+    received_at = datetime.now(timezone.utc) - timedelta(
         seconds=STALE_THRESHOLD_SECONDS + 30
     )
-    row.created_at = stale_at
-    row.received_at = stale_at
-    await db_session.commit()
+    await idempotency_service.accept_inbound_message(
+        db_session,
+        user_id=test_user.id,
+        phone_number_id=phone_number_id,
+        sender_wa_id=sender,
+        wa_message_id=wamid,
+        payload_ref=f"wa:{phone_number_id}:{wamid}",
+        received_at=received_at,
+        inbound_snapshot={
+            "metadata": {"phone_number_id": phone_number_id},
+            "messages": [
+                {"id": wamid, "from": sender, "type": "text", "text": {"body": "x"}}
+            ],
+            "contacts": [],
+        },
+    )
 
     key = conversation_key(test_user.id, phone_number_id, sender)
     assert await acquire_lease(key, "owner-a", ttl_seconds=900) is True

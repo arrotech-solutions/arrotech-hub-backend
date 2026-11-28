@@ -3,6 +3,7 @@
 import pytest
 
 from src.services.idempotency_service import ClaimResult, idempotency_service
+from tests.test_whatsapp_conversation_fifo import lease_redis  # noqa: F401
 
 
 @pytest.mark.asyncio
@@ -45,7 +46,7 @@ async def test_completed_duplicate_skips_and_failed_wamid_reprocesses(db_session
 
 @pytest.mark.asyncio
 async def test_workflow_exception_leaves_wamid_failed_not_completed(
-    db_session, test_user, async_engine
+    db_session, test_user, async_engine, lease_redis
 ):
     """A workflow error must not acknowledge the wamid, so a later delivery can run."""
     from datetime import datetime, timezone
@@ -91,7 +92,9 @@ async def test_workflow_exception_leaves_wamid_failed_not_completed(
         )
         == AcceptResult.created
     )
-    await idempotency_service.claim_message(db_session, test_user.id, "wamid.WORKFLOWFAIL1")
+    await idempotency_service.claim_message(
+        db_session, test_user.id, "wamid.WORKFLOWFAIL1", fifo_gate_passed=True
+    )
 
     maker = async_sessionmaker(
         async_engine,
@@ -100,14 +103,9 @@ async def test_workflow_exception_leaves_wamid_failed_not_completed(
         autocommit=False,
         autoflush=False,
     )
-    from tests.test_whatsapp_conversation_fifo import _InMemoryLeaseRedis
-
     with patch(
         "src.routers.whatsapp_webhook.get_session_maker",
         return_value=maker,
-    ), patch(
-        "src.services.whatsapp_conversation_fifo._lease_redis_client",
-        return_value=_InMemoryLeaseRedis(),
     ), patch.object(
         WhatsAppWorkflowTrigger,
         "has_active_conversational_agent",

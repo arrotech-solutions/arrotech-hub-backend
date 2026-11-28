@@ -160,7 +160,6 @@ class IdempotencyService:
             )
             .values(
                 processing_status="started",
-                created_at=datetime.utcnow(),
             )
         )
         result = await db.execute(stmt)
@@ -208,8 +207,13 @@ class IdempotencyService:
         user_id,
         wa_message_id: str,
         lease_owner: Optional[str] = None,
+        *,
+        fifo_gate_passed: bool = False,
     ) -> ClaimResult:
         """Attempt to claim a message for processing.
+
+        ``fifo_gate_passed`` must be True before transitioning pending→started
+        (after FIFO gate). Duplicate delivery paths must leave rows pending.
 
         Uses INSERT … ON CONFLICT DO NOTHING to atomically prevent two
         workers from both claiming the same message.
@@ -240,9 +244,6 @@ class IdempotencyService:
                 # Fresh claim — this worker owns processing
                 return ClaimResult.CLAIMED
 
-            if await self._try_claim_pending_status(db, user_id, wa_message_id):
-                return ClaimResult.CLAIMED
-
             # Row already exists — check its status
             existing = await db.execute(
                 select(ProcessedWebhookMessage).where(
@@ -264,6 +265,10 @@ class IdempotencyService:
                 return ClaimResult.ALREADY_COMPLETED
 
             if status == "pending":
+                if fifo_gate_passed and await self._try_claim_pending_status(
+                    db, user_id, wa_message_id
+                ):
+                    return ClaimResult.CLAIMED
                 return ClaimResult.ALREADY_IN_PROGRESS
 
             # 'failed' → allow retry by resetting to 'started'
@@ -360,6 +365,76 @@ class IdempotencyService:
                 e,
             )
 
+    @staticmethod
+    def conversation_confirmation_order_key(
+        user_id, phone_number_id: str, sender_wa_id: str
+    ) -> str:
+        """Tenant + session + confirmation scope for at-most-one place."""
+        return f"{user_id}:{phone_number_id}:{sender_wa_id}:confirmation"
+
+    async def claim_conversation_confirmation_order(
+        self,
+        db: AsyncSession,
+        user_id,
+        *,
+        phone_number_id: str,
+        sender_wa_id: str,
+    ) -> tuple:
+        """Claim order creation on the conversation anchor wamid (lowest sequence)."""
+        from ..models import ProcessedWebhookMessage
+
+        anchor = (
+            await db.execute(
+                select(ProcessedWebhookMessage.whatsapp_message_id)
+                .where(
+                    and_(
+                        ProcessedWebhookMessage.user_id == user_id,
+                        ProcessedWebhookMessage.phone_number_id == phone_number_id,
+                        ProcessedWebhookMessage.sender_wa_id == sender_wa_id,
+                        ProcessedWebhookMessage.conversation_sequence.isnot(None),
+                    )
+                )
+                .order_by(ProcessedWebhookMessage.conversation_sequence.asc())
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        if not anchor:
+            return False, None
+        _ = self.conversation_confirmation_order_key(
+            user_id, phone_number_id, sender_wa_id
+        )
+        return await self.claim_order_creation(db, user_id, anchor)
+
+    async def finalize_conversation_confirmation_order(
+        self,
+        db: AsyncSession,
+        user_id,
+        *,
+        phone_number_id: str,
+        sender_wa_id: str,
+        order_id: str,
+    ) -> None:
+        """Finalize order on the same anchor wamid used for confirmation place."""
+        from ..models import ProcessedWebhookMessage
+
+        anchor = (
+            await db.execute(
+                select(ProcessedWebhookMessage.whatsapp_message_id)
+                .where(
+                    and_(
+                        ProcessedWebhookMessage.user_id == user_id,
+                        ProcessedWebhookMessage.phone_number_id == phone_number_id,
+                        ProcessedWebhookMessage.sender_wa_id == sender_wa_id,
+                        ProcessedWebhookMessage.conversation_sequence.isnot(None),
+                    )
+                )
+                .order_by(ProcessedWebhookMessage.conversation_sequence.asc())
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        if anchor:
+            await self.finalize_order_creation(db, user_id, anchor, order_id)
+
     async def mark_dead(
         self,
         db: AsyncSession,
@@ -367,7 +442,7 @@ class IdempotencyService:
         wa_message_id: str,
         reason: str,
     ) -> bool:
-        """Dead-letter only eligible inbox rows; completed/dead rows are untouched."""
+        """Dead-letter only pending/failed rows; never steal completed/started turns."""
         from ..models import ProcessedWebhookMessage
 
         safe_reason = (reason or "unknown")[:240]
@@ -379,7 +454,7 @@ class IdempotencyService:
                         ProcessedWebhookMessage.user_id == user_id,
                         ProcessedWebhookMessage.whatsapp_message_id == wa_message_id,
                         ProcessedWebhookMessage.processing_status.in_(
-                            ("pending", "started", "failed")
+                            ("pending", "failed")
                         ),
                     )
                 )

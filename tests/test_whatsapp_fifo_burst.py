@@ -1,11 +1,12 @@
 """Adversarial FIFO burst + recovery redispatch (Track A3)."""
 
 import asyncio
+import random
 from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock, patch
 
 import pytest
-from sqlalchemy import and_, select
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from src.models import ProcessedWebhookMessage, WhatsAppContact, WhatsAppMessage
@@ -14,62 +15,46 @@ from src.services.whatsapp_workflow_trigger import WhatsAppWorkflowTrigger
 from tests.test_whatsapp_conversation_fifo import lease_redis  # noqa: F401
 
 
-async def _overlap_pump_all_incomplete(
+async def _overlap_pump_any_order(
     test_user,
     contact_id,
     msg_ids,
     *,
-    rounds: int = 60,
-    worker_sessions: list[AsyncSession] | None = None,
+    rounds: int = 80,
+    worker_count: int = 3,
 ):
-    """Concurrent workers race every incomplete message each round."""
+    """Concurrent workers repeatedly race ANY incomplete message (out-of-order)."""
     from src.routers.whatsapp_webhook import background_process_message
 
-    async def _one_pass():
-        await asyncio.gather(
-            *[
-                background_process_message(test_user.id, contact_id, msg_id)
-                for msg_id in msg_ids
-            ],
-            return_exceptions=True,
-        )
+    rng = random.Random(97)
 
-    if worker_sessions:
-        for _ in range(rounds):
-
-            async def _worker(session: AsyncSession):
-                for msg_id in msg_ids:
-                    row = await session.execute(
-                        select(ProcessedWebhookMessage)
-                        .join(
-                            WhatsAppMessage,
-                            WhatsAppMessage.whatsapp_message_id
-                            == ProcessedWebhookMessage.whatsapp_message_id,
-                        )
-                        .where(WhatsAppMessage.id == msg_id)
-                    )
-                    prow = row.scalar_one_or_none()
-                    if prow and prow.processing_status != "completed":
-                        await background_process_message(
-                            test_user.id, contact_id, msg_id
-                        )
-
+    async def _worker(worker_id: int):
+        for round_idx in range(rounds):
+            order = list(msg_ids)
+            if round_idx % 2 == 0:
+                order = list(reversed(order))
+            else:
+                rng.shuffle(order)
             await asyncio.gather(
-                *[_worker(s) for s in worker_sessions],
+                *[
+                    background_process_message(test_user.id, contact_id, mid)
+                    for mid in order
+                ],
                 return_exceptions=True,
             )
             await asyncio.sleep(0.01)
-    else:
-        for _ in range(rounds):
-            await _one_pass()
-            await asyncio.sleep(0.01)
+
+    await asyncio.gather(
+        *[_worker(i) for i in range(worker_count)],
+        return_exceptions=True,
+    )
 
 
 @pytest.mark.asyncio
 async def test_burst_fifo_completes_in_sequence_order(
     db_session, test_user, async_engine, lease_redis
 ):
-    """Overlapping workers must start and complete turns in conversation_sequence order."""
+    """Overlapping out-of-order workers → agent starts in conversation_sequence order."""
     phone_number_id = "burst-1"
     sender = "254701001001"
     base_received = datetime(2026, 7, 1, tzinfo=timezone.utc)
@@ -123,7 +108,7 @@ async def test_burst_fifo_completes_in_sequence_order(
         async with start_lock:
             if not any(w == wamid for _, w in process_starts):
                 process_starts.append((seq, wamid))
-        await asyncio.sleep(0.08)
+        await asyncio.sleep(0.06)
 
     maker = async_sessionmaker(
         async_engine,
@@ -147,36 +132,30 @@ async def test_burst_fifo_completes_in_sequence_order(
         "src.services.whatsapp_service.WhatsAppService.mark_message_read",
         new=AsyncMock(return_value=None),
     ):
-        async with maker() as s1, maker() as s2, maker() as s3:
-            pump_task = asyncio.create_task(
-                _overlap_pump_all_incomplete(
-                    test_user,
-                    contact.id,
-                    msg_ids,
-                    rounds=80,
-                    worker_sessions=[s1, s2, s3],
-                )
+        pump_task = asyncio.create_task(
+            _overlap_pump_any_order(
+                test_user, contact.id, msg_ids, rounds=60, worker_count=4
             )
-            for _ in range(500):
-                rows = (
-                    await db_session.execute(
-                        select(ProcessedWebhookMessage).where(
-                            ProcessedWebhookMessage.whatsapp_message_id.in_(wamids)
-                        )
+        )
+        for _ in range(600):
+            rows = (
+                await db_session.execute(
+                    select(ProcessedWebhookMessage).where(
+                        ProcessedWebhookMessage.whatsapp_message_id.in_(wamids)
                     )
-                ).scalars().all()
-                if rows and all(r.processing_status == "completed" for r in rows):
-                    break
-                await asyncio.sleep(0.02)
-            pump_task.cancel()
-            try:
-                await pump_task
-            except asyncio.CancelledError:
-                pass
+                )
+            ).scalars().all()
+            if rows and all(r.processing_status == "completed" for r in rows):
+                break
+            await asyncio.sleep(0.02)
+        pump_task.cancel()
+        try:
+            await pump_task
+        except asyncio.CancelledError:
+            pass
 
     assert len(process_starts) == 3
     assert [seq for seq, _ in process_starts] == [1, 2, 3]
-    assert [w for _, w in process_starts] == wamids
 
     rows = (
         await db_session.execute(
@@ -192,7 +171,7 @@ async def test_burst_fifo_completes_in_sequence_order(
 async def test_double_yes_burst_places_at_most_once(
     db_session, test_user, async_engine, lease_redis
 ):
-    """Concurrent YES turns → exactly one order claim across the conversation."""
+    """YES2 may be attempted first; FIFO + shared confirmation key → one place."""
     phone_number_id = "burst-yes"
     sender = "254701001002"
     base_received = datetime(2026, 7, 2, tzinfo=timezone.utc)
@@ -214,6 +193,7 @@ async def test_double_yes_burst_places_at_most_once(
     await db_session.commit()
     await db_session.refresh(contact)
 
+    msg_by_wamid = {}
     msg_ids = []
     for wamid in wamids:
         msg = WhatsAppMessage(
@@ -229,42 +209,37 @@ async def test_double_yes_burst_places_at_most_once(
         await db_session.commit()
         await db_session.refresh(msg)
         msg_ids.append(msg.id)
+        msg_by_wamid[wamid] = msg.id
 
     place_count = {"n": 0}
     place_lock = asyncio.Lock()
+    yes1_in_agent = asyncio.Event()
 
     async def _agent_yes(user_id, _contact, message):
         if (message.content or "").strip().upper() != "YES":
             return
+        wamid = message.whatsapp_message_id
+        if wamid == "wamid.YES1":
+            yes1_in_agent.set()
+            await asyncio.sleep(0.12)
         from src.services.idempotency_service import idempotency_service as idem
 
         async with place_lock:
-            existing = (
-                await db_session.execute(
-                    select(ProcessedWebhookMessage).where(
-                        and_(
-                            ProcessedWebhookMessage.user_id == user_id,
-                            ProcessedWebhookMessage.phone_number_id == phone_number_id,
-                            ProcessedWebhookMessage.sender_wa_id == sender,
-                            ProcessedWebhookMessage.order_id.isnot(None),
-                            ProcessedWebhookMessage.order_id != "__creating__",
-                        )
-                    )
-                )
-            ).scalars().first()
-            if existing is not None:
-                return
-            claimed, _ = await idem.claim_order_creation(
-                db_session, user_id, message.whatsapp_message_id
+            claimed, _ = await idem.claim_conversation_confirmation_order(
+                db_session,
+                user_id,
+                phone_number_id=phone_number_id,
+                sender_wa_id=sender,
             )
             if not claimed:
                 return
             place_count["n"] += 1
-            await idem.finalize_order_creation(
+            await idem.finalize_conversation_confirmation_order(
                 db_session,
                 user_id,
-                message.whatsapp_message_id,
-                f"ORD-{place_count['n']}",
+                phone_number_id=phone_number_id,
+                sender_wa_id=sender,
+                order_id=f"ORD-{place_count['n']}",
             )
 
     maker = async_sessionmaker(
@@ -274,6 +249,21 @@ async def test_double_yes_burst_places_at_most_once(
         autocommit=False,
         autoflush=False,
     )
+
+    async def _yes2_first_pump():
+        from src.routers.whatsapp_webhook import background_process_message
+
+        for _ in range(40):
+            await background_process_message(
+                test_user.id, contact.id, msg_by_wamid["wamid.YES2"]
+            )
+            if yes1_in_agent.is_set():
+                break
+            await asyncio.sleep(0.01)
+        await _overlap_pump_any_order(
+            test_user, contact.id, msg_ids, rounds=50, worker_count=3
+        )
+
     with patch(
         "src.routers.whatsapp_webhook.get_session_maker",
         return_value=maker,
@@ -289,31 +279,37 @@ async def test_double_yes_burst_places_at_most_once(
         "src.services.whatsapp_service.WhatsAppService.mark_message_read",
         new=AsyncMock(return_value=None),
     ):
-        async with maker() as s1, maker() as s2:
-            pump_task = asyncio.create_task(
-                _overlap_pump_all_incomplete(
-                    test_user,
-                    contact.id,
-                    msg_ids,
-                    rounds=80,
-                    worker_sessions=[s1, s2],
-                )
-            )
-            for _ in range(500):
-                rows = (
-                    await db_session.execute(
-                        select(ProcessedWebhookMessage).where(
-                            ProcessedWebhookMessage.whatsapp_message_id.in_(wamids)
-                        )
-                    )
-                ).scalars().all()
-                if rows and all(r.processing_status == "completed" for r in rows):
-                    break
-                await asyncio.sleep(0.02)
+        pump_task = asyncio.create_task(_yes2_first_pump())
+        try:
+            await asyncio.wait_for(pump_task, timeout=25.0)
+        except asyncio.TimeoutError:
             pump_task.cancel()
             try:
                 await pump_task
             except asyncio.CancelledError:
                 pass
+        for _ in range(200):
+            rows = (
+                await db_session.execute(
+                    select(ProcessedWebhookMessage).where(
+                        ProcessedWebhookMessage.whatsapp_message_id.in_(wamids)
+                    )
+                )
+            ).scalars().all()
+            if rows and all(r.processing_status == "completed" for r in rows):
+                break
+            await asyncio.sleep(0.05)
 
     assert place_count["n"] == 1
+    rows = (
+        await db_session.execute(
+            select(ProcessedWebhookMessage)
+            .where(ProcessedWebhookMessage.whatsapp_message_id.in_(wamids))
+            .order_by(ProcessedWebhookMessage.conversation_sequence.asc())
+        )
+    ).scalars().all()
+    yes1, yes2 = rows[0], rows[1]
+    assert yes1.processing_status == "completed"
+    assert yes2.processing_status == "completed"
+    assert yes1.completed_at is not None and yes2.completed_at is not None
+    assert yes1.completed_at <= yes2.completed_at

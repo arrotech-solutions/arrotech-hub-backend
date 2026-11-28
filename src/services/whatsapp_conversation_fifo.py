@@ -93,8 +93,7 @@ async def probe_fifo_lease(key: str) -> tuple[str, Optional[str]]:
     """Return lease probe state: ``none``, ``held``, or ``unknown`` (+ owner if held)."""
     redis_client = _lease_redis_client()
     if redis_client is None:
-        # No lease store available (e.g. local/tests without Redis).
-        return "none", None
+        return "unknown", None
     lease_key = _lease_redis_key(key)
 
     def _get():

@@ -626,7 +626,9 @@ async def test_active_lease_blocks_other_owner_stale_reclaim(
         received_at=datetime(2026, 3, 1, 8, 0, tzinfo=timezone.utc),
     )
     assert (
-        await idempotency_service.claim_message(db_session, test_user.id, wamid)
+        await idempotency_service.claim_message(
+            db_session, test_user.id, wamid, fifo_gate_passed=True
+        )
         == ClaimResult.CLAIMED
     )
     row = (
@@ -636,7 +638,9 @@ async def test_active_lease_blocks_other_owner_stale_reclaim(
             )
         )
     ).scalar_one()
-    row.created_at = datetime.utcnow() - timedelta(seconds=STALE_THRESHOLD_SECONDS + 30)
+    stale_at = datetime.utcnow() - timedelta(seconds=STALE_THRESHOLD_SECONDS + 30)
+    row.created_at = stale_at
+    row.received_at = stale_at
     await db_session.commit()
 
     key = conversation_key(test_user.id, phone_number_id, sender)
