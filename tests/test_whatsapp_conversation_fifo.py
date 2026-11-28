@@ -114,10 +114,10 @@ def test_conversation_key_includes_tenant_and_sender():
     assert str(uid) in k1
 
 
-def test_default_lease_ttl_exceeds_stale_claim_window():
+def test_default_lease_ttl_aligns_with_stale_claim_window():
     from src.services.idempotency_service import STALE_THRESHOLD_SECONDS
 
-    assert DEFAULT_LEASE_TTL_SECONDS > STALE_THRESHOLD_SECONDS
+    assert DEFAULT_LEASE_TTL_SECONDS == STALE_THRESHOLD_SECONDS
 
 
 @pytest.mark.asyncio
@@ -232,8 +232,7 @@ async def test_lower_sequence_must_process_before_higher(db_session, test_user, 
 async def test_evaluate_fifo_gate_lower_sequence_first(db_session, test_user, lease_redis):
     phone_number_id = "9010"
     sender = "254733333333"
-    received_at = datetime(2026, 6, 1, tzinfo=timezone.utc)
-    for wamid in ["wamid.GATE_1", "wamid.GATE_2"]:
+    for idx, wamid in enumerate(["wamid.GATE_1", "wamid.GATE_2"]):
         await idempotency_service.accept_inbound_message(
             db_session,
             user_id=test_user.id,
@@ -241,7 +240,7 @@ async def test_evaluate_fifo_gate_lower_sequence_first(db_session, test_user, le
             sender_wa_id=sender,
             wa_message_id=wamid,
             payload_ref=f"wa:{phone_number_id}:{wamid}",
-            received_at=received_at,
+            received_at=datetime(2026, 6, 1, idx, 0, tzinfo=timezone.utc),
         )
 
     head = await evaluate_fifo_gate(
@@ -357,6 +356,66 @@ async def test_evaluate_uses_accept_sender_not_mismatched_hint(
 
 
 @pytest.mark.asyncio
+async def test_reconcile_null_older_sequenced_younger_exact_pair(
+    db_session, test_user, lease_redis,
+):
+    """Older pending NULL + younger pending sequence=1: younger must defer after reconcile."""
+    phone_number_id = "9030"
+    sender = "254799999991"
+    older = ProcessedWebhookMessage(
+        id=uuid.uuid4(),
+        user_id=test_user.id,
+        whatsapp_message_id="wamid.EXACT_OLD",
+        processing_status="pending",
+        phone_number_id=phone_number_id,
+        sender_wa_id=sender,
+        conversation_sequence=None,
+        created_at=datetime(2026, 3, 1, 9, 0, tzinfo=timezone.utc),
+        received_at=datetime(2026, 3, 1, 9, 0, tzinfo=timezone.utc),
+    )
+    younger = ProcessedWebhookMessage(
+        id=uuid.uuid4(),
+        user_id=test_user.id,
+        whatsapp_message_id="wamid.EXACT_YOUNG",
+        processing_status="pending",
+        phone_number_id=phone_number_id,
+        sender_wa_id=sender,
+        conversation_sequence=1,
+        created_at=datetime(2026, 3, 1, 9, 5, tzinfo=timezone.utc),
+        received_at=datetime(2026, 3, 1, 9, 5, tzinfo=timezone.utc),
+    )
+    db_session.add_all([older, younger])
+    await db_session.commit()
+
+    gate = await evaluate_fifo_gate(
+        db_session,
+        user_id=test_user.id,
+        phone_number_id=phone_number_id,
+        sender_wa_id=sender,
+        wa_message_id="wamid.EXACT_YOUNG",
+        owner="worker-exact-young",
+    )
+    assert gate.proceed is False
+    old_row = (
+        await db_session.execute(
+            select(ProcessedWebhookMessage).where(
+                ProcessedWebhookMessage.whatsapp_message_id == "wamid.EXACT_OLD"
+            )
+        )
+    ).scalar_one()
+    young_row = (
+        await db_session.execute(
+            select(ProcessedWebhookMessage).where(
+                ProcessedWebhookMessage.whatsapp_message_id == "wamid.EXACT_YOUNG"
+            )
+        )
+    ).scalar_one()
+    assert old_row.conversation_sequence == 1
+    assert young_row.conversation_sequence == 2
+    assert old_row.processing_status == "pending"
+
+
+@pytest.mark.asyncio
 async def test_younger_sequenced_blocked_by_older_null_sibling(
     db_session, test_user, lease_redis
 ):
@@ -381,7 +440,7 @@ async def test_younger_sequenced_blocked_by_older_null_sibling(
         processing_status="pending",
         phone_number_id=phone_number_id,
         sender_wa_id=sender,
-        conversation_sequence=2,
+        conversation_sequence=1,
         created_at=datetime(2026, 1, 1, 10, 1, tzinfo=timezone.utc),
         received_at=datetime(2026, 1, 1, 10, 1, tzinfo=timezone.utc),
     )
@@ -397,7 +456,15 @@ async def test_younger_sequenced_blocked_by_older_null_sibling(
         owner="worker-young",
     )
     assert gate.proceed is False
-    assert gate.reason == "null_sequence_backlog"
+    assert gate.reason == "not_head_of_queue"
+    young_row = (
+        await db_session.execute(
+            select(ProcessedWebhookMessage).where(
+                ProcessedWebhookMessage.whatsapp_message_id == "wamid.SEQ_YOUNG"
+            )
+        )
+    ).scalar_one()
+    assert young_row.conversation_sequence == 2
 
     head = await evaluate_fifo_gate(
         db_session,
@@ -432,7 +499,6 @@ async def test_background_process_message_defers_younger_fifo(
 
     phone_number_id = "9021"
     sender = "254777777777"
-    received_at = datetime(2026, 2, 1, tzinfo=timezone.utc)
     await idempotency_service.accept_inbound_message(
         db_session,
         user_id=test_user.id,
@@ -440,7 +506,7 @@ async def test_background_process_message_defers_younger_fifo(
         sender_wa_id=sender,
         wa_message_id="wamid.BG_OLD",
         payload_ref=f"wa:{phone_number_id}:wamid.BG_OLD",
-        received_at=received_at,
+        received_at=datetime(2026, 2, 1, 9, 0, tzinfo=timezone.utc),
     )
     await idempotency_service.accept_inbound_message(
         db_session,
@@ -449,7 +515,7 @@ async def test_background_process_message_defers_younger_fifo(
         sender_wa_id=sender,
         wa_message_id="wamid.BG_YOUNG",
         payload_ref=f"wa:{phone_number_id}:wamid.BG_YOUNG",
-        received_at=received_at,
+        received_at=datetime(2026, 2, 1, 9, 5, tzinfo=timezone.utc),
     )
 
     contact = WhatsAppContact(

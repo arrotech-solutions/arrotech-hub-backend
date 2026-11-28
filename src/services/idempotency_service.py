@@ -23,8 +23,10 @@ logger = logging.getLogger(__name__)
 
 # If a 'started' record is older than this, we consider it stale
 # (the original processor likely crashed) and allow a retry.
-# FIFO workers hold Redis leases up to DEFAULT_LEASE_TTL_SECONDS (see whatsapp_conversation_fifo).
-STALE_THRESHOLD_SECONDS = 300  # 5 minutes
+from .whatsapp_conversation_fifo import FIFO_STALE_CLAIM_ALIGN_SECONDS
+
+# Aligned with Redis FIFO lease TTL so active turns are not stolen at 300s while lease is 900s.
+STALE_THRESHOLD_SECONDS = FIFO_STALE_CLAIM_ALIGN_SECONDS
 
 
 class ClaimResult(str, Enum):

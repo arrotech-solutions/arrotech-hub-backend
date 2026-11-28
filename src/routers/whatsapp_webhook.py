@@ -883,6 +883,7 @@ async def background_process_message(
     fifo_owner_for_lease: Optional[str] = None
     lease_heartbeat_stop: Optional[asyncio.Event] = None
     lease_heartbeat_task = None
+    fifo_lease_lost: Optional[asyncio.Event] = None
     async with session_maker() as db:
         try:
             # ── RLS: set tenant context for this background session ──
@@ -959,11 +960,13 @@ async def background_process_message(
                     from ..services.whatsapp_conversation_fifo import lease_heartbeat_loop
 
                     lease_heartbeat_stop = asyncio.Event()
+                    fifo_lease_lost = asyncio.Event()
                     lease_heartbeat_task = asyncio.create_task(
                         lease_heartbeat_loop(
                             conv_key_for_lease,
                             fifo_owner_for_lease,
                             lease_heartbeat_stop,
+                            fifo_lease_lost,
                         )
                     )
 
@@ -1159,6 +1162,21 @@ async def background_process_message(
                     return
             except Exception as e:
                 logger.error(f"[WHATSAPP WEBHOOK BG] Rate limit check error: {e}")
+
+            if fifo_lease_lost is not None and fifo_lease_lost.is_set():
+                logger.warning(
+                    "[WHATSAPP WEBHOOK BG] FIFO lease lost mid-turn — stopping %s",
+                    meta_message_id,
+                )
+                if meta_message_id:
+                    try:
+                        from ..services.idempotency_service import idempotency_service
+                        await idempotency_service.mark_failed(
+                            db, user_id, meta_message_id
+                        )
+                    except Exception:
+                        pass
+                return
 
             has_agent_workflow = False
             try:
