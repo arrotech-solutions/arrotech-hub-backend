@@ -7,10 +7,15 @@ import pytest
 
 from src.services.commerce_episodic_store import EpisodicEvent
 from src.services.commerce_runtime.state import CommerceState
-from src.services.commerce_working_memory import WorkingMemorySnapshot
+from src.services.commerce_working_memory import (
+    PendingQuestion,
+    WorkingMemorySnapshot,
+)
 from src.services.context_assembler import (
     AssembledContext,
+    MINIMAL_SAFETY_SYSTEM_STUB,
     assemble_ordering_context,
+    ordering_context_fallback,
     resolve_ordering_token_budget,
 )
 
@@ -28,12 +33,17 @@ def _episode(seq: int, role: str, text: str, wamid: str) -> EpisodicEvent:
 
 
 def test_resolve_token_budget_uses_model_not_hardcoded_2k():
-    budget = resolve_ordering_token_budget("gpt-4o-mini", token_budget=None)
-    assert budget > 2000
+    mini = resolve_ordering_token_budget("gpt-4o-mini", token_budget=None)
+    turbo = resolve_ordering_token_budget("gpt-3.5-turbo", token_budget=None)
+    unknown = resolve_ordering_token_budget("custom-model", token_budget=None)
+    assert mini > 2000
+    assert turbo > 2000
+    assert unknown >= 256
+    assert mini != unknown or mini > 8000
 
 
 def test_huge_system_prompt_keeps_current_message_and_commerce_state():
-    huge = "x" * 6000
+    huge = "x" * 20_000
     cart = CommerceState(
         cart_lines=[{"product_id": "p1", "name": "Pilau", "qty": 2}],
         phase="cart",
@@ -47,22 +57,70 @@ def test_huge_system_prompt_keeps_current_message_and_commerce_state():
         recent_episodes=[],
         summary="old summary " * 200,
         long_term_prefs=None,
-        token_budget=1200,
+        token_budget=600,
     )
     assert isinstance(assembled, AssembledContext)
+    assert assembled.telemetry.system_prompt_mode == "safety_stub"
+    assert assembled.telemetry.omitted_section.count("system_prompt") >= 1
     roles = [m["role"] for m in assembled.messages]
     assert roles[-1] == "user"
     assert assembled.messages[-1]["content"] == "Add another pilau"
-    commerce_blob = json.dumps(
-        {
-            "cart_lines": cart.cart_lines,
-            "phase": cart.phase,
-        }
+    joined = "\n".join(m["content"] for m in assembled.messages)
+    assert "p1" in joined or "Pilau" in joined
+    assert huge[:100] not in joined
+    assert MINIMAL_SAFETY_SYSTEM_STUB[:20] in joined
+
+
+def test_long_transcript_does_not_evict_working_memory():
+    wm = WorkingMemorySnapshot(
+        tenant_id=uuid.uuid4(),
+        conversation_id="ccm:test",
+        sequence=1,
+        pending_question=PendingQuestion(
+            field="size", options=["small", "large"], expected_answer="large"
+        ),
+        constraints={"budget_kes": 3000},
+    )
+    episodes = []
+    for i in range(1, 41):
+        episodes.append(_episode(i * 2 - 1, "user", f"noise {i} " * 15, f"wamid.u{i}"))
+        episodes.append(_episode(i * 2, "assistant", f"reply {i} " * 15, f"wamid.a{i}"))
+    assembled = assemble_ordering_context(
+        model_id="gpt-4o-mini",
+        system_prompt="sys",
+        current_message="large",
+        working_memory=wm,
+        commerce_state=None,
+        recent_episodes=episodes,
+        summary="",
+        long_term_prefs=None,
+        token_budget=400,
     )
     joined = "\n".join(m["content"] for m in assembled.messages)
-    assert "Pilau" in joined or "p1" in joined or commerce_blob[:20] in joined
-    assert assembled.telemetry.section_token_estimates.get("current_message", 0) > 0
-    assert assembled.telemetry.section_token_estimates.get("commerce_state", 0) > 0
+    assert "pending_question" in joined or "size" in joined
+    assert assembled.messages[-1]["content"] == "large"
+    assert assembled.telemetry.omitted_episode_ids
+
+
+def test_current_message_preserved_even_when_duplicates_last_line():
+    episodes = [
+        _episode(1, "user", "yes", "wamid.u1"),
+        _episode(2, "assistant", "got it", "wamid.a1"),
+    ]
+    assembled = assemble_ordering_context(
+        model_id="gpt-4o-mini",
+        system_prompt="sys",
+        current_message="yes",
+        working_memory=None,
+        commerce_state=None,
+        recent_episodes=episodes,
+        summary="",
+        long_term_prefs=None,
+        token_budget=2000,
+    )
+    user_turns = [m for m in assembled.messages if m["role"] == "user"]
+    assert user_turns[-1]["content"] == "yes"
+    assert user_turns.count({"role": "user", "content": "yes"}) >= 1
 
 
 def test_trim_preserves_complete_turn_pairs():
@@ -85,10 +143,7 @@ def test_trim_preserves_complete_turn_pairs():
         long_term_prefs=None,
         token_budget=80,
     )
-    transcript = [
-        m for m in assembled.messages if m["role"] in ("user", "assistant")
-    ]
-    # No dangling assistant without a preceding user in transcript (excluding final current user).
+    transcript = [m for m in assembled.messages if m["role"] in ("user", "assistant")]
     for i, msg in enumerate(transcript[:-1]):
         if msg["role"] == "assistant":
             assert i > 0 and transcript[i - 1]["role"] == "user"
@@ -114,29 +169,19 @@ def test_omitted_old_chat_recorded_in_telemetry():
     )
     assert assembled.telemetry.omitted_episode_ids
     assert "wamid.omit1" in assembled.telemetry.omitted_episode_ids or any(
-        oid in assembled.telemetry.omitted_episode_ids for oid in ("wamid.omit1", "wamid.omit2")
+        oid in assembled.telemetry.omitted_episode_ids
+        for oid in ("wamid.omit1", "wamid.omit2")
     )
 
 
-def test_working_memory_included_when_budget_allows():
-    wm = WorkingMemorySnapshot(
-        tenant_id=uuid.uuid4(),
-        conversation_id="ccm:test",
-        sequence=1,
-        pending_question=None,
-        constraints={"budget_kes": 3000},
-        active_task="order_meal",
+def test_ordering_context_fallback_keeps_commerce_and_current():
+    cart = CommerceState(cart_lines=[{"product_id": "x", "qty": 1}], phase="cart")
+    fb = ordering_context_fallback(
+        current_message="yes",
+        commerce_state=cart,
+        telemetry_reason="assembler_error",
     )
-    assembled = assemble_ordering_context(
-        model_id="gpt-4o-mini",
-        system_prompt="sys",
-        current_message="large",
-        working_memory=wm,
-        commerce_state=None,
-        recent_episodes=[],
-        summary="",
-        long_term_prefs=None,
-        token_budget=2000,
-    )
-    joined = "\n".join(m["content"] for m in assembled.messages)
-    assert "3000" in joined or "budget_kes" in joined
+    joined = "\n".join(m["content"] for m in fb.messages)
+    assert fb.messages[-1]["content"] == "yes"
+    assert "x" in joined
+    assert "assembler_error" in fb.telemetry.omitted_section

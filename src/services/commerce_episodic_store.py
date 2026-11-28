@@ -129,6 +129,29 @@ async def append_episode(db: AsyncSession, event: EpisodicEvent) -> EpisodicEven
     raise RuntimeError("failed to allocate episodic sequence after retries")
 
 
+async def list_episodes_recent(
+    db: AsyncSession,
+    *,
+    tenant_id,
+    conversation_id: str,
+    limit: int = 200,
+) -> list[EpisodicEvent]:
+    """Return the newest ``limit`` episodes in chronological order (for context assembly)."""
+    uid = _as_uuid(tenant_id)
+    stmt = (
+        select(CommerceEpisodicEvent)
+        .where(
+            CommerceEpisodicEvent.user_id == uid,
+            CommerceEpisodicEvent.conversation_id == conversation_id,
+        )
+        .order_by(CommerceEpisodicEvent.sequence.desc())
+        .limit(max(1, limit))
+    )
+    result = await db.execute(stmt)
+    rows = list(reversed(result.scalars().all()))
+    return [_row_to_event(row) for row in rows]
+
+
 async def list_episodes(
     db: AsyncSession,
     *,

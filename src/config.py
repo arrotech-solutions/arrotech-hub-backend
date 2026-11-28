@@ -311,8 +311,11 @@ class BaseConfig(BaseSettings):
 
     # Ordering context assembler (replaces fixed CCM 2k path for commerce turns)
     ORDERING_CONTEXT_ASSEMBLER_ENABLED: bool = True
-    ORDERING_CONTEXT_TOKEN_BUDGET: int = 8000
+    ORDERING_AGENT_MODEL: Optional[str] = None  # defaults to OPENAI_BACKGROUND_MODEL
+    OPENAI_BACKGROUND_MODEL: str = "gpt-4o-mini"
+    ORDERING_CONTEXT_TOKEN_BUDGET: int = 8000  # fallback for unknown models
     ORDERING_CONTEXT_TOKEN_SAFETY_MARGIN: float = 0.85
+    ORDERING_CONTEXT_EPISODE_TAIL_LIMIT: int = 200
 
     # Conversational agent — escalation & multilingual
     AGENT_AUTO_ESCALATION_ENABLED: bool = True

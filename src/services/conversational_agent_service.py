@@ -5497,62 +5497,81 @@ This business accepts table reservations. A reservation is SEPARATE from orderin
                 return messages, False
 
             if ordering_turn and db is not None and user is not None:
-                from .commerce_episodic_store import list_episodes
+                from .commerce_episodic_store import EpisodicEvent, list_episodes_recent
                 from .commerce_runtime.agent_wiring import _state_from_metadata
                 from .commerce_working_memory import load_working_memory
-                from .context_assembler import assemble_ordering_context
-
-                working_memory = await load_working_memory(
-                    db,
-                    tenant_id=user.id,
-                    conversation_id=session_key,
+                from .context_assembler import (
+                    assemble_ordering_context,
+                    ordering_context_fallback,
+                    resolve_ordering_model_id,
                 )
-                episodes = await list_episodes(
-                    db,
-                    tenant_id=user.id,
-                    conversation_id=session_key,
-                    after_seq=None,
-                    limit=200,
-                )
-                if not episodes and session.messages:
-                    for idx, msg in enumerate(session.messages[-40:]):
-                        role = msg.get("role") or "user"
-                        text = msg.get("content") or ""
-                        if not text.strip():
-                            continue
-                        from .commerce_episodic_store import EpisodicEvent
-
-                        episodes.append(
-                            EpisodicEvent(
-                                tenant_id=user.id,
-                                conversation_id=session_key,
-                                sequence=idx + 1,
-                                event_type="inbound" if role == "user" else "outbound",
-                                text=text,
-                                provider_message_id=f"ccm:{idx}",
-                            )
-                        )
 
                 commerce_state = _state_from_metadata(session.metadata)
-                assembled = assemble_ordering_context(
-                    model_id="gpt-4o-mini",
-                    system_prompt=system_prompt,
-                    current_message=current_message,
-                    working_memory=working_memory,
-                    commerce_state=commerce_state,
-                    recent_episodes=episodes,
-                    summary=session.summary or "",
-                    long_term_prefs=None,
-                    token_budget=None,
+                model_id = resolve_ordering_model_id()
+                ep_limit = int(
+                    getattr(settings, "ORDERING_CONTEXT_EPISODE_TAIL_LIMIT", 200) or 200
                 )
-                tel = assembled.telemetry
-                logger.debug(
-                    "[CONV_AGENT] ordering context assembled budget=%s used=%s omitted_eps=%s",
-                    tel.token_budget,
-                    tel.token_used,
-                    len(tel.omitted_episode_ids),
-                )
-                return assembled.messages, True
+                try:
+                    working_memory = await load_working_memory(
+                        db,
+                        tenant_id=user.id,
+                        conversation_id=session_key,
+                    )
+                    episodes = await list_episodes_recent(
+                        db,
+                        tenant_id=user.id,
+                        conversation_id=session_key,
+                        limit=ep_limit,
+                    )
+                    if not episodes and session.messages:
+                        for idx, msg in enumerate(session.messages[-40:]):
+                            role = msg.get("role") or "user"
+                            text = msg.get("content") or ""
+                            if not text.strip():
+                                continue
+                            episodes.append(
+                                EpisodicEvent(
+                                    tenant_id=user.id,
+                                    conversation_id=session_key,
+                                    sequence=idx + 1,
+                                    event_type="inbound" if role == "user" else "outbound",
+                                    text=text,
+                                    provider_message_id=f"ccm:{idx}",
+                                )
+                            )
+
+                    assembled = assemble_ordering_context(
+                        model_id=model_id,
+                        system_prompt=system_prompt,
+                        current_message=current_message,
+                        working_memory=working_memory,
+                        commerce_state=commerce_state,
+                        recent_episodes=episodes,
+                        summary=session.summary or "",
+                        long_term_prefs=None,
+                        token_budget=None,
+                    )
+                    tel = assembled.telemetry
+                    logger.debug(
+                        "[CONV_AGENT] ordering context assembled model=%s budget=%s used=%s omitted_eps=%s",
+                        model_id,
+                        tel.token_budget,
+                        tel.token_used,
+                        len(tel.omitted_episode_ids),
+                    )
+                    return assembled.messages, True
+                except Exception as asm_err:
+                    logger.warning(
+                        "[CONV_AGENT] ordering context assembler failed: %s",
+                        asm_err,
+                        exc_info=True,
+                    )
+                    fallback = ordering_context_fallback(
+                        current_message=current_message,
+                        commerce_state=commerce_state,
+                        telemetry_reason="assembler_error",
+                    )
+                    return fallback.messages, True
 
             max_tokens = getattr(settings, "ORDERING_CONTEXT_TOKEN_BUDGET", None) or getattr(
                 settings, "CCM_MAX_TOKENS", 2000
