@@ -2153,6 +2153,7 @@ class ProcessedWebhookMessage(Base):
     recovery_attempts = Column(Integer, nullable=False, server_default="0")
     dead_letter_reason = Column(String(256), nullable=True)
     inbound_snapshot = Column(JSON, nullable=True)
+    last_redispatched_at = Column(DateTime(timezone=True), nullable=True)
 
     created_at = Column(DateTime(timezone=True), server_default=func.now())
 

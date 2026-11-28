@@ -317,6 +317,16 @@ async def test_stale_pending_redispatched_by_recovery_sweep(
     assert result["redispatched"] >= 1
     assert dispatch_calls
     assert dispatch_calls[0][0]["messages"][0]["id"] == wamid
+    row = (
+        await db_session.execute(
+            select(ProcessedWebhookMessage).where(
+                ProcessedWebhookMessage.whatsapp_message_id == wamid
+            )
+        )
+    ).scalar_one()
+    assert row.recovery_attempts == 0
+    assert row.last_redispatched_at is not None
+    assert row.processing_status != "dead"
 
 
 @pytest.mark.asyncio
@@ -340,7 +350,13 @@ async def test_max_recovery_attempts_dead_letters(db_session, test_user, lease_r
         wa_message_id=wamid,
         payload_ref=f"wa:{phone_number_id}:{wamid}",
         received_at=received_at,
-        inbound_snapshot={"metadata": {"phone_number_id": phone_number_id}, "messages": [], "contacts": []},
+        inbound_snapshot={
+            "metadata": {"phone_number_id": phone_number_id},
+            "messages": [
+                {"id": wamid, "from": sender, "type": "text", "text": {"body": "dead"}},
+            ],
+            "contacts": [],
+        },
     )
     row = (
         await db_session.execute(
@@ -350,6 +366,7 @@ async def test_max_recovery_attempts_dead_letters(db_session, test_user, lease_r
         )
     ).scalar_one()
     row.recovery_attempts = MAX_INBOUND_RECOVERY_ATTEMPTS
+    row.processing_status = "failed"
     row.received_at = received_at
     await db_session.commit()
 
@@ -358,7 +375,7 @@ async def test_max_recovery_attempts_dead_letters(db_session, test_user, lease_r
 
     await db_session.refresh(row)
     assert row.processing_status == "dead"
-    assert "missing_snapshot" in (row.dead_letter_reason or "")
+    assert "max_attempts" in (row.dead_letter_reason or "")
 
 
 @pytest.mark.asyncio
@@ -433,6 +450,158 @@ async def test_recovery_skips_pending_when_fifo_lease_held(
     result = await requeue_stale_inbound_events(db_session, dispatch=_noop)
     assert result.get("skipped_lease_held", 0) >= 1
     assert not dispatch_calls
+
+
+@pytest.mark.asyncio
+async def test_pending_repeat_redispatch_increments_attempts(
+    db_session, test_user, lease_redis
+):
+    """Second stale wakeup after no progress increments recovery_attempts."""
+    from src.services.idempotency_service import STALE_THRESHOLD_SECONDS
+    from src.services.whatsapp_inbound_recovery import requeue_stale_inbound_events
+
+    wamid = "wamid.PENDING_REPEAT"
+    phone_number_id = "recovery-pn"
+    sender = "254700000097"
+    received_at = datetime.now(timezone.utc) - timedelta(
+        seconds=STALE_THRESHOLD_SECONDS + 120
+    )
+    await idempotency_service.accept_inbound_message(
+        db_session,
+        user_id=test_user.id,
+        phone_number_id=phone_number_id,
+        sender_wa_id=sender,
+        wa_message_id=wamid,
+        payload_ref=f"wa:{phone_number_id}:{wamid}",
+        received_at=received_at,
+        inbound_snapshot={
+            "metadata": {"phone_number_id": phone_number_id},
+            "messages": [
+                {
+                    "id": wamid,
+                    "from": sender,
+                    "type": "text",
+                    "text": {"body": "still here"},
+                }
+            ],
+            "contacts": [],
+        },
+    )
+    now = datetime.utcnow()
+    await requeue_stale_inbound_events(db_session, dispatch=lambda *a, **k: None, now=now)
+    row = (
+        await db_session.execute(
+            select(ProcessedWebhookMessage).where(
+                ProcessedWebhookMessage.whatsapp_message_id == wamid
+            )
+        )
+    ).scalar_one()
+    assert row.recovery_attempts == 0
+    assert row.last_redispatched_at is not None
+
+    row.last_redispatched_at = now - timedelta(seconds=STALE_THRESHOLD_SECONDS + 30)
+    await db_session.commit()
+    await requeue_stale_inbound_events(
+        db_session, dispatch=lambda *a, **k: None, now=now
+    )
+    await db_session.refresh(row)
+    assert row.recovery_attempts == 1
+
+
+@pytest.mark.asyncio
+async def test_started_stale_without_lease_becomes_failed(
+    db_session, test_user, lease_redis
+):
+    from src.services.idempotency_service import ClaimResult, STALE_THRESHOLD_SECONDS
+    from src.services.whatsapp_inbound_recovery import requeue_stale_inbound_events
+
+    wamid = "wamid.STARTED_FAIL"
+    phone_number_id = "9036"
+    sender = "254755566677"
+    received_at = datetime.now(timezone.utc) - timedelta(
+        seconds=STALE_THRESHOLD_SECONDS + 60
+    )
+    await idempotency_service.accept_inbound_message(
+        db_session,
+        user_id=test_user.id,
+        phone_number_id=phone_number_id,
+        sender_wa_id=sender,
+        wa_message_id=wamid,
+        payload_ref=f"wa:{phone_number_id}:{wamid}",
+        received_at=received_at,
+        inbound_snapshot={
+            "metadata": {"phone_number_id": phone_number_id},
+            "messages": [
+                {"id": wamid, "from": sender, "type": "text", "text": {"body": "x"}}
+            ],
+            "contacts": [],
+        },
+    )
+    assert (
+        await idempotency_service.claim_message(
+            db_session, test_user.id, wamid, fifo_gate_passed=True
+        )
+        == ClaimResult.CLAIMED
+    )
+    result = await requeue_stale_inbound_events(db_session, dispatch=lambda *a, **k: None)
+    assert result.get("started_to_failed", 0) >= 1
+    row = (
+        await db_session.execute(
+            select(ProcessedWebhookMessage).where(
+                ProcessedWebhookMessage.whatsapp_message_id == wamid
+            )
+        )
+    ).scalar_one()
+    assert row.processing_status == "failed"
+
+
+@pytest.mark.asyncio
+async def test_failed_row_hits_dead_after_max_recovery_attempts(
+    db_session, test_user, lease_redis
+):
+    from src.services.idempotency_service import STALE_THRESHOLD_SECONDS
+    from src.services.whatsapp_inbound_recovery import (
+        MAX_INBOUND_RECOVERY_ATTEMPTS,
+        requeue_stale_inbound_events,
+    )
+
+    wamid = "wamid.FAILED_MAX"
+    phone_number_id = "9037"
+    sender = "254766677788"
+    received_at = datetime.now(timezone.utc) - timedelta(
+        seconds=STALE_THRESHOLD_SECONDS + 60
+    )
+    await idempotency_service.accept_inbound_message(
+        db_session,
+        user_id=test_user.id,
+        phone_number_id=phone_number_id,
+        sender_wa_id=sender,
+        wa_message_id=wamid,
+        payload_ref=f"wa:{phone_number_id}:{wamid}",
+        received_at=received_at,
+        inbound_snapshot={
+            "metadata": {"phone_number_id": phone_number_id},
+            "messages": [
+                {"id": wamid, "from": sender, "type": "text", "text": {"body": "go"}}
+            ],
+            "contacts": [],
+        },
+    )
+    await idempotency_service.mark_failed(db_session, test_user.id, wamid)
+    row = (
+        await db_session.execute(
+            select(ProcessedWebhookMessage).where(
+                ProcessedWebhookMessage.whatsapp_message_id == wamid
+            )
+        )
+    ).scalar_one()
+    row.recovery_attempts = MAX_INBOUND_RECOVERY_ATTEMPTS
+    await db_session.commit()
+
+    result = await requeue_stale_inbound_events(db_session, dispatch=lambda *a, **k: None)
+    assert result.get("dead_lettered", 0) >= 1
+    await db_session.refresh(row)
+    assert row.processing_status == "dead"
 
 
 @pytest.mark.asyncio
