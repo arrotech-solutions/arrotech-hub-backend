@@ -357,6 +357,164 @@ async def test_evaluate_uses_accept_sender_not_mismatched_hint(
 
 
 @pytest.mark.asyncio
+async def test_younger_sequenced_blocked_by_older_null_sibling(
+    db_session, test_user, lease_redis
+):
+    """Younger row with sequence N must not run while an older null sibling is pending."""
+    phone_number_id = "9020"
+    sender = "254788888888"
+    older = ProcessedWebhookMessage(
+        id=uuid.uuid4(),
+        user_id=test_user.id,
+        whatsapp_message_id="wamid.NULL_OLD",
+        processing_status="pending",
+        phone_number_id=phone_number_id,
+        sender_wa_id=sender,
+        conversation_sequence=None,
+        created_at=datetime(2026, 1, 1, 10, 0, tzinfo=timezone.utc),
+        received_at=datetime(2026, 1, 1, 10, 0, tzinfo=timezone.utc),
+    )
+    younger = ProcessedWebhookMessage(
+        id=uuid.uuid4(),
+        user_id=test_user.id,
+        whatsapp_message_id="wamid.SEQ_YOUNG",
+        processing_status="pending",
+        phone_number_id=phone_number_id,
+        sender_wa_id=sender,
+        conversation_sequence=2,
+        created_at=datetime(2026, 1, 1, 10, 1, tzinfo=timezone.utc),
+        received_at=datetime(2026, 1, 1, 10, 1, tzinfo=timezone.utc),
+    )
+    db_session.add_all([older, younger])
+    await db_session.commit()
+
+    gate = await evaluate_fifo_gate(
+        db_session,
+        user_id=test_user.id,
+        phone_number_id=phone_number_id,
+        sender_wa_id=sender,
+        wa_message_id="wamid.SEQ_YOUNG",
+        owner="worker-young",
+    )
+    assert gate.proceed is False
+    assert gate.reason == "null_sequence_backlog"
+
+    head = await evaluate_fifo_gate(
+        db_session,
+        user_id=test_user.id,
+        phone_number_id=phone_number_id,
+        sender_wa_id=sender,
+        wa_message_id="wamid.NULL_OLD",
+        owner="worker-old",
+    )
+    assert head.proceed is True
+    assert (
+        await db_session.execute(
+            select(ProcessedWebhookMessage).where(
+                ProcessedWebhookMessage.whatsapp_message_id == "wamid.NULL_OLD"
+            )
+        )
+    ).scalar_one().conversation_sequence == 1
+
+
+@pytest.mark.asyncio
+async def test_background_process_message_defers_younger_fifo(
+    db_session, test_user, async_engine, lease_redis
+):
+    """Worker path returns early when FIFO blocks a younger wamid."""
+    from unittest.mock import AsyncMock, patch
+
+    from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+    from src.models import WhatsAppContact, WhatsAppMessage
+    from src.routers.whatsapp_webhook import background_process_message
+    from src.services.whatsapp_workflow_trigger import WhatsAppWorkflowTrigger
+
+    phone_number_id = "9021"
+    sender = "254777777777"
+    received_at = datetime(2026, 2, 1, tzinfo=timezone.utc)
+    await idempotency_service.accept_inbound_message(
+        db_session,
+        user_id=test_user.id,
+        phone_number_id=phone_number_id,
+        sender_wa_id=sender,
+        wa_message_id="wamid.BG_OLD",
+        payload_ref=f"wa:{phone_number_id}:wamid.BG_OLD",
+        received_at=received_at,
+    )
+    await idempotency_service.accept_inbound_message(
+        db_session,
+        user_id=test_user.id,
+        phone_number_id=phone_number_id,
+        sender_wa_id=sender,
+        wa_message_id="wamid.BG_YOUNG",
+        payload_ref=f"wa:{phone_number_id}:wamid.BG_YOUNG",
+        received_at=received_at,
+    )
+
+    contact = WhatsAppContact(
+        user_id=test_user.id,
+        phone_number=sender,
+        name="Buyer",
+    )
+    db_session.add(contact)
+    await db_session.commit()
+    await db_session.refresh(contact)
+
+    msg = WhatsAppMessage(
+        user_id=test_user.id,
+        contact_id=contact.id,
+        direction="incoming",
+        message_type="text",
+        content="second",
+        whatsapp_message_id="wamid.BG_YOUNG",
+        status="delivered",
+    )
+    db_session.add(msg)
+    await db_session.commit()
+    await db_session.refresh(msg)
+
+    workflow_mock = AsyncMock()
+    maker = async_sessionmaker(
+        async_engine,
+        class_=AsyncSession,
+        expire_on_commit=False,
+        autocommit=False,
+        autoflush=False,
+    )
+    with patch(
+        "src.routers.whatsapp_webhook.get_session_maker",
+        return_value=maker,
+    ), patch.object(
+        WhatsAppWorkflowTrigger,
+        "has_active_conversational_agent",
+        new=AsyncMock(return_value=True),
+    ), patch.object(
+        WhatsAppWorkflowTrigger,
+        "on_message_received",
+        workflow_mock,
+    ), patch(
+        "src.services.whatsapp_service.WhatsAppService.mark_message_read",
+        new=AsyncMock(return_value=None),
+    ):
+        await background_process_message(
+            test_user.id,
+            contact.id,
+            msg.id,
+        )
+
+    workflow_mock.assert_not_called()
+    row = (
+        await db_session.execute(
+            select(ProcessedWebhookMessage).where(
+                ProcessedWebhookMessage.whatsapp_message_id == "wamid.BG_YOUNG"
+            )
+        )
+    ).scalar_one()
+    assert row.processing_status == "pending"
+
+
+@pytest.mark.asyncio
 async def test_missing_identity_defers_without_lease(db_session, test_user, lease_redis):
     gate = await evaluate_fifo_gate(
         db_session,

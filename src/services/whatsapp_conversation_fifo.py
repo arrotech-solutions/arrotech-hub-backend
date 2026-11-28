@@ -19,8 +19,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 logger = logging.getLogger(__name__)
 
-# Longer than idempotency STALE_THRESHOLD (300s) so live turns are not stolen mid-flight.
+# Lease TTL must exceed idempotency STALE_THRESHOLD_SECONDS (300) and typical agent turns.
+# Heartbeat renews at LEASE_HEARTBEAT_INTERVAL_SECONDS so live owners keep TTL fresh.
 DEFAULT_LEASE_TTL_SECONDS = 900
+LEASE_HEARTBEAT_INTERVAL_SECONDS = 180
+FIFO_STALE_CLAIM_ALIGN_SECONDS = DEFAULT_LEASE_TTL_SECONDS
 _LEASE_PREFIX = "wa:fifo:lease:"
 
 _RELEASE_LUA = """
@@ -83,6 +86,26 @@ async def renew_lease(key: str, owner: str, *, ttl_seconds: int) -> bool:
         return bool(redis_client.expire(lease_key, ttl_seconds))
 
     return await asyncio.to_thread(_renew)
+
+
+async def lease_heartbeat_loop(
+    conv_key: str,
+    owner: str,
+    stop: asyncio.Event,
+    *,
+    ttl_seconds: int = DEFAULT_LEASE_TTL_SECONDS,
+    interval_seconds: int = LEASE_HEARTBEAT_INTERVAL_SECONDS,
+) -> None:
+    """Renew Redis lease periodically until ``stop`` is set (long-turn safety)."""
+    while not stop.is_set():
+        try:
+            await asyncio.wait_for(stop.wait(), timeout=interval_seconds)
+            return
+        except asyncio.TimeoutError:
+            renewed = await renew_lease(conv_key, owner, ttl_seconds=ttl_seconds)
+            if not renewed:
+                logger.warning("[FIFO] heartbeat lost lease for %s", conv_key)
+                return
 
 
 async def release_lease(key: str, owner: str) -> None:
@@ -164,6 +187,105 @@ def _conversation_filter(user_id, phone_number_id: str, sender_wa_id: str):
     )
 
 
+def _chronological_order():
+    from ..models import ProcessedWebhookMessage
+
+    return (
+        func.coalesce(
+            ProcessedWebhookMessage.received_at,
+            ProcessedWebhookMessage.created_at,
+        ).asc(),
+        ProcessedWebhookMessage.created_at.asc(),
+    )
+
+
+async def _conversation_advisory_lock(
+    db: AsyncSession,
+    user_id,
+    phone_number_id: str,
+    sender_wa_id: str,
+) -> None:
+    import zlib
+    from sqlalchemy import text
+
+    lock_key = zlib.crc32(
+        conversation_key(user_id, phone_number_id, sender_wa_id).encode()
+    ) & 0x7FFFFFFF
+    bind = db.get_bind()
+    if bind is not None and bind.dialect.name == "postgresql":
+        await db.execute(text("SELECT pg_advisory_xact_lock(:k)"), {"k": lock_key})
+
+
+async def backfill_null_sequences_chronological(
+    db: AsyncSession,
+    user_id,
+    phone_number_id: str,
+    sender_wa_id: str,
+    wa_message_id: str,
+) -> Optional[int]:
+    """Assign sequences to ALL null active rows in time order (only when ``wa_message_id`` is oldest null)."""
+    from ..models import ProcessedWebhookMessage
+
+    conv = _conversation_filter(user_id, phone_number_id, sender_wa_id)
+    null_rows = (
+        await db.execute(
+            select(ProcessedWebhookMessage)
+            .where(conv, ProcessedWebhookMessage.conversation_sequence.is_(None))
+            .order_by(*_chronological_order())
+        )
+    ).scalars().all()
+
+    if not null_rows:
+        row = (
+            await db.execute(
+                select(ProcessedWebhookMessage).where(
+                    ProcessedWebhookMessage.whatsapp_message_id == wa_message_id,
+                )
+            )
+        ).scalar_one_or_none()
+        if row and row.conversation_sequence is not None:
+            return int(row.conversation_sequence)
+        return None
+
+    if null_rows[0].whatsapp_message_id != wa_message_id:
+        return None
+
+    await _conversation_advisory_lock(db, user_id, phone_number_id, sender_wa_id)
+
+    active_rows = (
+        await db.execute(
+            select(ProcessedWebhookMessage).where(conv).order_by(*_chronological_order())
+        )
+    ).scalars().all()
+
+    next_seq = 1
+    target_seq: Optional[int] = None
+    for row in active_rows:
+        if row.conversation_sequence is not None:
+            existing = int(row.conversation_sequence)
+            if existing < next_seq:
+                existing = next_seq
+            next_seq = max(next_seq, existing + 1)
+            if row.whatsapp_message_id == wa_message_id:
+                target_seq = existing
+        else:
+            await db.execute(
+                update(ProcessedWebhookMessage)
+                .where(ProcessedWebhookMessage.id == row.id)
+                .values(
+                    conversation_sequence=next_seq,
+                    phone_number_id=row.phone_number_id or phone_number_id,
+                    sender_wa_id=row.sender_wa_id or sender_wa_id,
+                )
+            )
+            if row.whatsapp_message_id == wa_message_id:
+                target_seq = next_seq
+            next_seq += 1
+
+    await db.commit()
+    return target_seq
+
+
 async def ensure_conversation_sequence(
     db: AsyncSession,
     user_id,
@@ -172,7 +294,7 @@ async def ensure_conversation_sequence(
     phone_number_id: str,
     sender_wa_id: str,
 ) -> Optional[int]:
-    """Backfill sequence on legacy/null rows before FIFO evaluation."""
+    """Resolve sequence; backfill null backlog in chronological order when eligible."""
     from ..models import ProcessedWebhookMessage
 
     row = (
@@ -190,18 +312,28 @@ async def ensure_conversation_sequence(
     if row.conversation_sequence is not None:
         return int(row.conversation_sequence)
 
-    seq = await next_conversation_sequence(db, user_id, phone_number_id, sender_wa_id)
-    await db.execute(
-        update(ProcessedWebhookMessage)
-        .where(ProcessedWebhookMessage.id == row.id)
-        .values(
-            conversation_sequence=seq,
-            phone_number_id=row.phone_number_id or phone_number_id,
-            sender_wa_id=row.sender_wa_id or sender_wa_id,
-        )
+    return await backfill_null_sequences_chronological(
+        db, user_id, phone_number_id, sender_wa_id, wa_message_id
     )
-    await db.commit()
-    return seq
+
+
+async def has_null_sequence_backlog(
+    db: AsyncSession,
+    user_id,
+    phone_number_id: str,
+    sender_wa_id: str,
+) -> bool:
+    from ..models import ProcessedWebhookMessage
+
+    conv = _conversation_filter(user_id, phone_number_id, sender_wa_id)
+    count = (
+        await db.execute(
+            select(func.count())
+            .select_from(ProcessedWebhookMessage)
+            .where(conv, ProcessedWebhookMessage.conversation_sequence.is_(None))
+        )
+    ).scalar_one()
+    return bool(count and int(count) > 0)
 
 
 async def resolve_inbound_event_identity(
@@ -246,61 +378,22 @@ async def is_lowest_unprocessed_sequence(
     sequence: int,
     wa_message_id: str,
 ) -> bool:
-    """True when this event is head of queue (null-sequence legacy rows block younger events)."""
+    """True when this event is head: no null backlog ahead and lowest sequence."""
     from ..models import ProcessedWebhookMessage
 
     conv = _conversation_filter(user_id, phone_number_id, sender_wa_id)
+
+    if await has_null_sequence_backlog(db, user_id, phone_number_id, sender_wa_id):
+        return False
 
     min_seq = (
         await db.execute(
             select(func.min(ProcessedWebhookMessage.conversation_sequence)).where(conv)
         )
     ).scalar_one_or_none()
-    if min_seq is not None and int(sequence) > int(min_seq):
-        return False
-    if min_seq is not None and int(sequence) != int(min_seq):
-        return False
-
-    my_row = (
-        await db.execute(
-            select(ProcessedWebhookMessage).where(
-                and_(
-                    ProcessedWebhookMessage.user_id == user_id,
-                    ProcessedWebhookMessage.whatsapp_message_id == wa_message_id,
-                )
-            )
-        )
-    ).scalar_one_or_none()
-    if not my_row:
-        return False
-
-    null_older = (
-        await db.execute(
-            select(func.count())
-            .select_from(ProcessedWebhookMessage)
-            .where(
-                conv,
-                ProcessedWebhookMessage.conversation_sequence.is_(None),
-                ProcessedWebhookMessage.id != my_row.id,
-                ProcessedWebhookMessage.created_at < my_row.created_at,
-            )
-        )
-    ).scalar_one()
-    if null_older and null_older > 0:
-        return False
-
     if min_seq is None:
-        null_rows = (
-            await db.execute(
-                select(ProcessedWebhookMessage)
-                .where(conv, ProcessedWebhookMessage.conversation_sequence.is_(None))
-                .order_by(ProcessedWebhookMessage.created_at.asc())
-            )
-        ).scalars().all()
-        if null_rows and null_rows[0].whatsapp_message_id != wa_message_id:
-            return False
-
-    return True
+        return False
+    return int(sequence) == int(min_seq)
 
 
 async def get_event_sequence(
@@ -356,6 +449,19 @@ async def evaluate_fifo_gate(
     )
     if not auth_phone or not auth_sender:
         return FifoGateResult(proceed=False, reason="missing_inbound_event")
+
+    from ..models import ProcessedWebhookMessage
+
+    current = (
+        await db.execute(
+            select(ProcessedWebhookMessage).where(
+                ProcessedWebhookMessage.whatsapp_message_id == wa_message_id,
+            )
+        )
+    ).scalar_one_or_none()
+    if current and current.conversation_sequence is not None:
+        if await has_null_sequence_backlog(db, user_id, auth_phone, auth_sender):
+            return FifoGateResult(proceed=False, reason="null_sequence_backlog")
 
     seq = await ensure_conversation_sequence(
         db,

@@ -23,6 +23,7 @@ logger = logging.getLogger(__name__)
 
 # If a 'started' record is older than this, we consider it stale
 # (the original processor likely crashed) and allow a retry.
+# FIFO workers hold Redis leases up to DEFAULT_LEASE_TTL_SECONDS (see whatsapp_conversation_fifo).
 STALE_THRESHOLD_SECONDS = 300  # 5 minutes
 
 

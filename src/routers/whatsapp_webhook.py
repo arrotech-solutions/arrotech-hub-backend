@@ -5,6 +5,7 @@ This is the critical piece for enabling auto-reply and chatbot features.
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Query, BackgroundTasks
 from fastapi.responses import PlainTextResponse
+import asyncio
 import logging
 from datetime import datetime
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -880,6 +881,8 @@ async def background_process_message(
     meta_message_id = ""  # Meta's wam.xxx message ID, threaded to downstream ops
     conv_key_for_lease: Optional[str] = None
     fifo_owner_for_lease: Optional[str] = None
+    lease_heartbeat_stop: Optional[asyncio.Event] = None
+    lease_heartbeat_task = None
     async with session_maker() as db:
         try:
             # ── RLS: set tenant context for this background session ──
@@ -952,6 +955,16 @@ async def background_process_message(
                 if auth_phone and auth_sender:
                     conv_key_for_lease = conversation_key(
                         user_id, auth_phone, auth_sender
+                    )
+                    from ..services.whatsapp_conversation_fifo import lease_heartbeat_loop
+
+                    lease_heartbeat_stop = asyncio.Event()
+                    lease_heartbeat_task = asyncio.create_task(
+                        lease_heartbeat_loop(
+                            conv_key_for_lease,
+                            fifo_owner_for_lease,
+                            lease_heartbeat_stop,
+                        )
                     )
 
             # ── Idempotency Layer 2: two-phase claim prevents duplicate processing ──
@@ -1212,6 +1225,16 @@ async def background_process_message(
                 except Exception:
                     pass
         finally:
+            if lease_heartbeat_stop is not None:
+                lease_heartbeat_stop.set()
+            if lease_heartbeat_task is not None:
+                lease_heartbeat_task.cancel()
+                try:
+                    await lease_heartbeat_task
+                except asyncio.CancelledError:
+                    pass
+                except Exception:
+                    pass
             if conv_key_for_lease and fifo_owner_for_lease:
                 from ..services.whatsapp_conversation_fifo import release_lease
 
