@@ -3,17 +3,22 @@
 from __future__ import annotations
 
 import uuid
+from datetime import datetime
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..models import CommerceEpisodicEvent
 
+_MAX_SEQUENCE_RETRIES = 5
+
 
 class EpisodicEvent(BaseModel):
     """One durable turn fragment for context assembly (not commerce truth)."""
+
+    model_config = ConfigDict(extra="allow")
 
     id: uuid.UUID | None = None
     tenant_id: uuid.UUID
@@ -23,6 +28,10 @@ class EpisodicEvent(BaseModel):
     provider_message_id: str | None = None
     text: str | None = None
     payload: dict | None = None
+    turn_id: str | None = None
+    sender: str | None = None
+    phone_number_id: str | None = None
+    created_at: datetime | None = None
 
     @field_validator("tenant_id", mode="before")
     @classmethod
@@ -48,6 +57,10 @@ def _row_to_event(row: CommerceEpisodicEvent) -> EpisodicEvent:
         provider_message_id=row.provider_message_id,
         text=row.text,
         payload=row.payload,
+        turn_id=row.turn_id,
+        sender=row.sender,
+        phone_number_id=row.phone_number_id,
+        created_at=row.created_at,
     )
 
 
@@ -87,39 +100,50 @@ async def append_episode(db: AsyncSession, event: EpisodicEvent) -> EpisodicEven
         if existing is not None:
             return existing
 
-    sequence = await _next_sequence(db, tenant_id, event.conversation_id)
-    row = CommerceEpisodicEvent(
-        user_id=tenant_id,
-        conversation_id=event.conversation_id,
-        sequence=sequence,
-        event_type=event.event_type,
-        provider_message_id=event.provider_message_id,
-        text=event.text,
-        payload=event.payload,
-    )
-    try:
-        async with db.begin_nested():
-            db.add(row)
-            await db.flush()
-    except IntegrityError:
-        if event.provider_message_id:
-            dup = await _load_by_wamid(db, tenant_id, event.provider_message_id)
-            if dup is not None:
-                return dup
-        raise
-    return _row_to_event(row)
+    for _attempt in range(_MAX_SEQUENCE_RETRIES):
+        sequence = await _next_sequence(db, tenant_id, event.conversation_id)
+        row = CommerceEpisodicEvent(
+            user_id=tenant_id,
+            conversation_id=event.conversation_id,
+            sequence=sequence,
+            event_type=event.event_type,
+            provider_message_id=event.provider_message_id,
+            text=event.text,
+            payload=event.payload,
+            turn_id=event.turn_id,
+            sender=event.sender,
+            phone_number_id=event.phone_number_id,
+        )
+        try:
+            async with db.begin_nested():
+                db.add(row)
+                await db.flush()
+            return _row_to_event(row)
+        except IntegrityError:
+            if event.provider_message_id:
+                dup = await _load_by_wamid(db, tenant_id, event.provider_message_id)
+                if dup is not None:
+                    return dup
+            continue
+
+    raise RuntimeError("failed to allocate episodic sequence after retries")
 
 
 async def list_episodes(
     db: AsyncSession,
     *,
+    tenant_id,
     conversation_id: str,
     after_seq: int | None,
     limit: int,
 ) -> list[EpisodicEvent]:
+    uid = _as_uuid(tenant_id)
     stmt = (
         select(CommerceEpisodicEvent)
-        .where(CommerceEpisodicEvent.conversation_id == conversation_id)
+        .where(
+            CommerceEpisodicEvent.user_id == uid,
+            CommerceEpisodicEvent.conversation_id == conversation_id,
+        )
         .order_by(CommerceEpisodicEvent.sequence.asc())
         .limit(max(1, limit))
     )

@@ -2449,6 +2449,9 @@ class CommerceEpisodicEvent(Base):
     provider_message_id = Column(String(128), nullable=True)
     text = Column(Text, nullable=True)
     payload = Column(JSON, nullable=True)
+    turn_id = Column(String(64), nullable=True)
+    sender = Column(String(128), nullable=True)
+    phone_number_id = Column(String(32), nullable=True)
     created_at = Column(DateTime(timezone=True), server_default=func.now())
 
     user = relationship("User", foreign_keys=[user_id])
