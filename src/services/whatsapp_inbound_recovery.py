@@ -1,19 +1,22 @@
 """
 Periodic recovery for durable WhatsApp inbound accepts (Track A3).
 
-DLQ / recovery_attempts policy (round 3)
+DLQ / recovery_attempts policy (round 4)
 ----------------------------------------
 - Webhook accept never touches ``recovery_attempts``.
-- First stale ``pending`` redispatch (no ``last_redispatched_at``): Celery wake-up
-  only — set ``last_redispatched_at``, do **not** increment attempts.
-- Further progress counting: increment ``recovery_attempts`` only when
-  (a) status is already ``failed``, or
-  (b) status is still ``pending`` and ``last_redispatched_at`` is older than the
-  stale TTL (prior redispatch did not claim/complete).
-- ``started`` + stale + no lease: reclassify to ``failed`` (retryable), never DLQ.
-- ``mark_dead``: only ``pending``/``failed``, attempts >= MAX, lease probe ``none``,
-  stale — never ``completed``, never ``started`` with live lease.
-- Missing snapshots: never replay empty body; DLQ when attempts exhausted.
+- ``pending`` and ``failed`` share one redispatch lease. Do not increment and do
+  not enqueue again until ``last_redispatched_at`` is null (one wake allowed) or
+  older than the lease TTL (900s).
+- Decision order once the row is stale and the FIFO probe is ``none``:
+  1. attempts >= MAX and the redispatch lease is clear → ``mark_dead``, no enqueue.
+  2. else enqueue, stamp ``last_redispatched_at``, then increment. Increment only
+     for ``failed``, or for ``pending`` that already had a prior redispatch.
+- A sweep never dead-letters a row whose last enqueue is still inside the lease.
+- ``started`` + stale + no lease: reclassify to ``failed`` and clear
+  ``last_redispatched_at`` so the next beat can redispatch once before DLQ.
+- ``mark_dead`` never applies to ``completed`` or to ``started``.
+- Missing snapshots: never replay empty body; DLQ only when attempts are already
+  exhausted and the redispatch lease is clear.
 """
 
 from __future__ import annotations
@@ -101,6 +104,17 @@ async def _lease_probe(row) -> tuple[str, Optional[str]]:
     return await probe_fifo_lease(conversation_key(row.user_id, phone, sender))
 
 
+def _redispatch_lease_clear(last_redispatched: Optional[datetime], *, now: datetime) -> bool:
+    """True when no enqueue is still inside the lease TTL.
+
+    A null stamp allows one wake. A stamp younger than the lease blocks both
+    another redispatch and ``mark_dead``.
+    """
+    if last_redispatched is None:
+        return True
+    return _is_stale_at(last_redispatched, now=now)
+
+
 def _can_mark_dead(
     row, *, now: datetime, lease_state: str, attempts: int
 ) -> bool:
@@ -110,7 +124,10 @@ def _can_mark_dead(
         return False
     if not _is_stale(row, now=now):
         return False
-    return attempts >= MAX_INBOUND_RECOVERY_ATTEMPTS
+    if attempts < MAX_INBOUND_RECOVERY_ATTEMPTS:
+        return False
+    last = _naive_utc(getattr(row, "last_redispatched_at", None))
+    return _redispatch_lease_clear(last, now=now)
 
 
 async def _record_last_redispatch(db: AsyncSession, row_id, *, when: datetime) -> bool:
@@ -118,7 +135,12 @@ async def _record_last_redispatch(db: AsyncSession, row_id, *, when: datetime) -
 
     result = await db.execute(
         update(ProcessedWebhookMessage)
-        .where(ProcessedWebhookMessage.id == row_id)
+        .where(
+            and_(
+                ProcessedWebhookMessage.id == row_id,
+                ProcessedWebhookMessage.processing_status.in_(_DLQ_STATUSES),
+            )
+        )
         .values(last_redispatched_at=when)
     )
     await db.commit()
@@ -133,6 +155,7 @@ async def _increment_recovery_attempt(db: AsyncSession, row_id) -> bool:
         .where(
             and_(
                 ProcessedWebhookMessage.id == row_id,
+                ProcessedWebhookMessage.processing_status.in_(_DLQ_STATUSES),
                 ProcessedWebhookMessage.recovery_attempts < MAX_INBOUND_RECOVERY_ATTEMPTS,
             )
         )
@@ -155,7 +178,7 @@ async def _reclassify_started_as_failed(db: AsyncSession, row) -> bool:
                 ProcessedWebhookMessage.processing_status == "started",
             )
         )
-        .values(processing_status="failed")
+        .values(processing_status="failed", last_redispatched_at=None)
     )
     await db.commit()
     return result.rowcount == 1
@@ -211,70 +234,48 @@ async def requeue_stale_inbound_events(
             stats["skipped_fresh"] += 1
             continue
 
-        payload = build_recovery_webhook_value(row)
-        if payload is None:
-            stats["skipped_no_snapshot"] += 1
-            if _can_mark_dead(row, now=now, lease_state=lease_state, attempts=attempts):
-                if await idempotency_service.mark_dead(
-                    db,
-                    row.user_id,
-                    row.whatsapp_message_id,
-                    _MISSING_SNAPSHOT_REASON,
-                ):
-                    stats["dead_lettered"] += 1
+        last_redispatched = _naive_utc(getattr(row, "last_redispatched_at", None))
+        if not _redispatch_lease_clear(last_redispatched, now=now):
+            stats["skipped_fresh"] += 1
             continue
 
+        payload = build_recovery_webhook_value(row)
         if _can_mark_dead(row, now=now, lease_state=lease_state, attempts=attempts):
+            reason = (
+                _DEAD_LETTER_REASON if payload is not None else _MISSING_SNAPSHOT_REASON
+            )
             if await idempotency_service.mark_dead(
                 db,
                 row.user_id,
                 row.whatsapp_message_id,
-                _DEAD_LETTER_REASON,
+                reason,
             ):
                 stats["dead_lettered"] += 1
             continue
 
-        last_redispatched = _naive_utc(getattr(row, "last_redispatched_at", None))
-        first_pending_wake = (
-            status == "pending" and last_redispatched is None
-        )
-        repeat_no_progress = (
-            status == "pending"
-            and last_redispatched is not None
-            and _is_stale_at(last_redispatched, now=now)
-        )
-        failed_redispatch = status == "failed"
-
-        if not (first_pending_wake or repeat_no_progress or failed_redispatch):
-            stats["skipped_fresh"] += 1
-            continue
-
-        if repeat_no_progress or failed_redispatch:
-            if not await _increment_recovery_attempt(db, row.id):
-                continue
-            await db.refresh(row)
-            attempts = int(getattr(row, "recovery_attempts", 0) or 0)
-            if _can_mark_dead(row, now=now, lease_state=lease_state, attempts=attempts):
-                if await idempotency_service.mark_dead(
-                    db,
-                    row.user_id,
-                    row.whatsapp_message_id,
-                    _DEAD_LETTER_REASON,
-                ):
-                    stats["dead_lettered"] += 1
-                continue
-
-        if not await _record_last_redispatch(db, row.id, when=now):
+        if payload is None:
+            stats["skipped_no_snapshot"] += 1
             continue
 
         try:
             send(payload, row.user_id)
-            stats["redispatched"] += 1
         except Exception as exc:
             logger.warning(
                 "[INBOUND_RECOVERY] dispatch failed for %s: %s",
                 row.whatsapp_message_id,
                 exc,
             )
+            continue
+
+        if not await _record_last_redispatch(db, row.id, when=now):
+            continue
+
+        count_attempt = status == "failed" or (
+            status == "pending" and last_redispatched is not None
+        )
+        if count_attempt:
+            await _increment_recovery_attempt(db, row.id)
+
+        stats["redispatched"] += 1
 
     return stats

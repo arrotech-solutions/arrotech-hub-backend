@@ -604,6 +604,236 @@ async def test_failed_row_hits_dead_after_max_recovery_attempts(
     assert row.processing_status == "dead"
 
 
+async def _seed_stale_replayable(
+    db_session,
+    test_user,
+    *,
+    wamid: str,
+    phone_number_id: str,
+    sender: str,
+    body: str = "retry me",
+):
+    """Accept a replayable inbox row already older than the lease TTL."""
+    from src.services.idempotency_service import STALE_THRESHOLD_SECONDS
+
+    received_at = datetime.now(timezone.utc) - timedelta(
+        seconds=STALE_THRESHOLD_SECONDS + 180
+    )
+    await idempotency_service.accept_inbound_message(
+        db_session,
+        user_id=test_user.id,
+        phone_number_id=phone_number_id,
+        sender_wa_id=sender,
+        wa_message_id=wamid,
+        payload_ref=f"wa:{phone_number_id}:{wamid}",
+        received_at=received_at,
+        inbound_snapshot={
+            "metadata": {"phone_number_id": phone_number_id},
+            "messages": [
+                {
+                    "id": wamid,
+                    "from": sender,
+                    "type": "text",
+                    "text": {"body": body},
+                }
+            ],
+            "contacts": [],
+        },
+    )
+    row = (
+        await db_session.execute(
+            select(ProcessedWebhookMessage).where(
+                ProcessedWebhookMessage.whatsapp_message_id == wamid
+            )
+        )
+    ).scalar_one()
+    return row
+
+
+@pytest.mark.asyncio
+async def test_failed_row_not_dead_on_beats_inside_lease_ttl(
+    db_session, test_user, lease_redis
+):
+    """Consecutive 5-minute beats must not DLQ a failed row inside one lease."""
+    from src.services.idempotency_service import STALE_THRESHOLD_SECONDS
+    from src.services.whatsapp_inbound_recovery import (
+        MAX_INBOUND_RECOVERY_ATTEMPTS,
+        requeue_stale_inbound_events,
+    )
+
+    wamid = "wamid.FAILED_LEASE"
+    row = await _seed_stale_replayable(
+        db_session,
+        test_user,
+        wamid=wamid,
+        phone_number_id="9041",
+        sender="254700111001",
+    )
+    await idempotency_service.mark_failed(db_session, test_user.id, wamid)
+    await db_session.refresh(row)
+    row.recovery_attempts = MAX_INBOUND_RECOVERY_ATTEMPTS - 1
+    row.last_redispatched_at = None
+    await db_session.commit()
+
+    calls = []
+    origin = datetime.utcnow()
+    first = await requeue_stale_inbound_events(
+        db_session,
+        now=origin,
+        dispatch=lambda *a, **k: calls.append(1),
+    )
+    assert first["redispatched"] == 1
+    assert first["dead_lettered"] == 0
+    await db_session.refresh(row)
+    assert row.processing_status == "failed"
+    assert row.recovery_attempts == MAX_INBOUND_RECOVERY_ATTEMPTS
+    assert row.last_redispatched_at is not None
+
+    for minutes in (5, 10):
+        beat = await requeue_stale_inbound_events(
+            db_session,
+            now=origin + timedelta(minutes=minutes),
+            dispatch=lambda *a, **k: calls.append(1),
+        )
+        assert beat["redispatched"] == 0
+        assert beat["dead_lettered"] == 0
+
+    await db_session.refresh(row)
+    assert row.processing_status == "failed"
+    assert row.recovery_attempts == MAX_INBOUND_RECOVERY_ATTEMPTS
+    assert len(calls) == 1
+    assert minutes * 60 < STALE_THRESHOLD_SECONDS
+
+    claim = await idempotency_service.claim_message(
+        db_session, test_user.id, wamid, fifo_gate_passed=True
+    )
+    assert claim == ClaimResult.STALE_RETRY
+
+
+@pytest.mark.asyncio
+async def test_failed_row_dies_only_after_max_cycles_spaced_by_ttl(
+    db_session, test_user, lease_redis
+):
+    """MAX failed redispatches, each a lease TTL apart, then the next eligible beat DLQs."""
+    from src.services.idempotency_service import STALE_THRESHOLD_SECONDS
+    from src.services.whatsapp_inbound_recovery import (
+        MAX_INBOUND_RECOVERY_ATTEMPTS,
+        requeue_stale_inbound_events,
+    )
+
+    wamid = "wamid.FAILED_SPACED"
+    row = await _seed_stale_replayable(
+        db_session,
+        test_user,
+        wamid=wamid,
+        phone_number_id="9042",
+        sender="254700111002",
+    )
+    await idempotency_service.mark_failed(db_session, test_user.id, wamid)
+    await db_session.refresh(row)
+    row.recovery_attempts = 0
+    row.last_redispatched_at = None
+    await db_session.commit()
+
+    origin = datetime.utcnow()
+    step = timedelta(seconds=STALE_THRESHOLD_SECONDS + 5)
+    calls = []
+    for cycle in range(MAX_INBOUND_RECOVERY_ATTEMPTS):
+        beat = await requeue_stale_inbound_events(
+            db_session,
+            now=origin + step * cycle,
+            dispatch=lambda *a, **k: calls.append(1),
+        )
+        assert beat["redispatched"] == 1
+        assert beat["dead_lettered"] == 0
+        await db_session.refresh(row)
+        assert row.processing_status == "failed"
+        assert row.recovery_attempts == cycle + 1
+
+    last_wake = origin + step * (MAX_INBOUND_RECOVERY_ATTEMPTS - 1)
+    inside = await requeue_stale_inbound_events(
+        db_session,
+        now=last_wake + timedelta(seconds=STALE_THRESHOLD_SECONDS - 30),
+        dispatch=lambda *a, **k: calls.append(1),
+    )
+    assert inside["redispatched"] == 0
+    assert inside["dead_lettered"] == 0
+    await db_session.refresh(row)
+    assert row.processing_status == "failed"
+
+    dying = await requeue_stale_inbound_events(
+        db_session,
+        now=last_wake + timedelta(seconds=STALE_THRESHOLD_SECONDS + 30),
+        dispatch=lambda *a, **k: calls.append(1),
+    )
+    assert dying["dead_lettered"] == 1
+    assert dying["redispatched"] == 0
+    await db_session.refresh(row)
+    assert row.processing_status == "dead"
+    assert len(calls) == MAX_INBOUND_RECOVERY_ATTEMPTS
+
+
+@pytest.mark.asyncio
+async def test_started_to_failed_gets_redispatch_before_dead(
+    db_session, test_user, lease_redis
+):
+    """A crashed started row at high attempts is reclassified, then redispatched once."""
+    from src.services.idempotency_service import STALE_THRESHOLD_SECONDS
+    from src.services.whatsapp_inbound_recovery import (
+        MAX_INBOUND_RECOVERY_ATTEMPTS,
+        requeue_stale_inbound_events,
+    )
+
+    wamid = "wamid.STARTED_REDISPATCH"
+    phone_number_id = "9043"
+    sender = "254700111003"
+    row = await _seed_stale_replayable(
+        db_session,
+        test_user,
+        wamid=wamid,
+        phone_number_id=phone_number_id,
+        sender=sender,
+    )
+    assert (
+        await idempotency_service.claim_message(
+            db_session, test_user.id, wamid, fifo_gate_passed=True
+        )
+        == ClaimResult.CLAIMED
+    )
+    await db_session.refresh(row)
+    row.recovery_attempts = MAX_INBOUND_RECOVERY_ATTEMPTS - 1
+    row.last_redispatched_at = datetime.utcnow()
+    await db_session.commit()
+
+    calls = []
+    now = datetime.utcnow()
+    reclass = await requeue_stale_inbound_events(
+        db_session,
+        now=now,
+        dispatch=lambda *a, **k: calls.append(1),
+    )
+    assert reclass["started_to_failed"] >= 1
+    assert reclass["redispatched"] == 0
+    assert reclass["dead_lettered"] == 0
+    await db_session.refresh(row)
+    assert row.processing_status == "failed"
+    assert row.last_redispatched_at is None
+    assert row.recovery_attempts == MAX_INBOUND_RECOVERY_ATTEMPTS - 1
+
+    follow = await requeue_stale_inbound_events(
+        db_session,
+        now=now + timedelta(minutes=5),
+        dispatch=lambda *a, **k: calls.append(1),
+    )
+    assert follow["redispatched"] == 1
+    assert follow["dead_lettered"] == 0
+    await db_session.refresh(row)
+    assert row.processing_status == "failed"
+    assert row.recovery_attempts == MAX_INBOUND_RECOVERY_ATTEMPTS
+    assert len(calls) == 1
+    assert 5 * 60 < STALE_THRESHOLD_SECONDS
+
+
 @pytest.mark.asyncio
 async def test_claim_without_fifo_gate_leaves_pending(db_session, test_user):
     """Duplicate delivery must not pending→started before FIFO gate."""
