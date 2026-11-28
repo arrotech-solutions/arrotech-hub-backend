@@ -221,3 +221,25 @@ def poll_stk_order_payment_task(self, **kwargs):
 
     _run_async(_poll())
     return {"status": "polled", "order_id": kwargs.get("order_id")}
+
+
+@app.task(
+    name="src.tasks.webhook_tasks.requeue_stale_inbound_events_task",
+    bind=True,
+    max_retries=0,
+    acks_late=True,
+)
+def requeue_stale_inbound_events_task(self):
+    """Periodic sweep: redispatch stale durable inbound events or dead-letter them."""
+    logger.info("[CeleryWebhook] Running inbound recovery sweep")
+
+    async def _sweep():
+        from src.database import system_session
+        from src.services.whatsapp_inbound_recovery import requeue_stale_inbound_events
+
+        async with system_session() as db:
+            return await requeue_stale_inbound_events(db)
+
+    stats = _run_async(_sweep())
+    logger.info("[CeleryWebhook] Inbound recovery sweep: %s", stats)
+    return stats

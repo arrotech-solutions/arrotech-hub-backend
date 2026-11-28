@@ -202,6 +202,11 @@ async def accept_and_dispatch_whatsapp_incoming(
         payload_ref = f"wa:{phone_number_id}:{wamid}"
 
         sender_wa_id = msg.get("from") or ""
+        inbound_snapshot = {
+            "metadata": value.get("metadata") or {"phone_number_id": phone_number_id},
+            "messages": [msg],
+            "contacts": value.get("contacts") or [],
+        }
         accept = await idempotency_service.accept_inbound_message(
             db,
             user_id=owner_user_id,
@@ -210,6 +215,7 @@ async def accept_and_dispatch_whatsapp_incoming(
             payload_ref=payload_ref,
             received_at=received_at,
             sender_wa_id=sender_wa_id or None,
+            inbound_snapshot=inbound_snapshot,
         )
         if accept == AcceptResult.created:
             should_dispatch = True

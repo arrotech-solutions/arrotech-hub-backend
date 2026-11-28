@@ -2149,6 +2149,11 @@ class ProcessedWebhookMessage(Base):
     confirmation_sent = Column(Boolean, nullable=False, server_default="false")
     receipt_sent = Column(Boolean, nullable=False, server_default="false")
 
+    # Track A3: recovery poller + DLQ
+    recovery_attempts = Column(Integer, nullable=False, server_default="0")
+    dead_letter_reason = Column(String(256), nullable=True)
+    inbound_snapshot = Column(JSON, nullable=True)
+
     created_at = Column(DateTime(timezone=True), server_default=func.now())
 
     __table_args__ = (

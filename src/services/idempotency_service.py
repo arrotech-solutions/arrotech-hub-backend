@@ -14,7 +14,7 @@ import logging
 import uuid
 from datetime import datetime, timedelta
 from enum import Enum
-from typing import Optional
+from typing import Any, Dict, Optional
 
 from sqlalchemy import select, update, and_
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -70,6 +70,7 @@ class IdempotencyService:
         payload_ref: str,
         received_at: datetime,
         sender_wa_id: Optional[str] = None,
+        inbound_snapshot: Optional[Dict[str, Any]] = None,
     ) -> AcceptResult:
         """Durably accept an inbound WhatsApp message before webhook HTTP ACK.
 
@@ -100,6 +101,7 @@ class IdempotencyService:
                     conversation_sequence=sequence,
                     payload_ref=payload_ref,
                     received_at=received_at,
+                    inbound_snapshot=inbound_snapshot,
                 )
                 .on_conflict_do_nothing(constraint="uq_processed_user_wa_msg")
             )
@@ -246,7 +248,7 @@ class IdempotencyService:
             status = row.processing_status
 
             # NULL or 'completed' → already done
-            if status is None or status == "completed":
+            if status is None or status == "completed" or status == "dead":
                 return ClaimResult.ALREADY_COMPLETED
 
             if status == "pending":
@@ -343,6 +345,41 @@ class IdempotencyService:
         except Exception as e:
             logger.warning(
                 "[IDEMPOTENCY] mark_completed failed for %s: %s",
+                wa_message_id,
+                e,
+            )
+
+    async def mark_dead(
+        self,
+        db: AsyncSession,
+        user_id,
+        wa_message_id: str,
+        reason: str,
+    ) -> None:
+        """Dead-letter an inbound event after bounded recovery attempts."""
+        from ..models import ProcessedWebhookMessage
+
+        safe_reason = (reason or "unknown")[:240]
+        try:
+            await db.execute(
+                update(ProcessedWebhookMessage)
+                .where(
+                    and_(
+                        ProcessedWebhookMessage.user_id == user_id,
+                        ProcessedWebhookMessage.whatsapp_message_id == wa_message_id,
+                    )
+                )
+                .values(
+                    processing_status="dead",
+                    dead_letter_reason=safe_reason,
+                    processing_result="dead_letter",
+                    completed_at=datetime.utcnow(),
+                )
+            )
+            await db.commit()
+        except Exception as e:
+            logger.warning(
+                "[IDEMPOTENCY] mark_dead failed for %s: %s",
                 wa_message_id,
                 e,
             )

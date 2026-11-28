@@ -201,6 +201,13 @@ app.conf.beat_schedule = {
         "options": {"queue": "low"},
     },
 
+    # ── WhatsApp inbound recovery (every 5 minutes) ──
+    "requeue-stale-whatsapp-inbound-every-5m": {
+        "task": "src.tasks.webhook_tasks.requeue_stale_inbound_events_task",
+        "schedule": crontab(minute="*/5"),
+        "options": {"queue": "low"},
+    },
+
 }
 
 # ── Observability Signals ────────────────────────────────────────────────────

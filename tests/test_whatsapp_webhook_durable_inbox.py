@@ -1,11 +1,13 @@
 """Durable WhatsApp inbound accept before webhook ACK (Track A1)."""
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from httpx import AsyncClient
 from sqlalchemy import select
+
+from tests.test_whatsapp_conversation_fifo import lease_redis  # noqa: F401
 
 from src.models import Connection, ProcessedWebhookMessage
 from src.services.idempotency_service import (
@@ -264,3 +266,131 @@ async def test_claim_pending_is_atomic_single_winner(db_session, test_user):
     second = await idempotency_service.claim_message(db_session, test_user.id, wamid)
     assert first == ClaimResult.CLAIMED
     assert second == ClaimResult.ALREADY_IN_PROGRESS
+
+
+@pytest.mark.asyncio
+async def test_stale_pending_redispatched_by_recovery_sweep(db_session, test_user):
+    """Recovery poller re-enqueues durable accepts left pending past lease TTL."""
+    from src.services.idempotency_service import STALE_THRESHOLD_SECONDS
+    from src.services.whatsapp_inbound_recovery import requeue_stale_inbound_events
+
+    wamid = "wamid.STALE_PENDING"
+    phone_number_id = "recovery-pn"
+    sender = "254700000099"
+    received_at = datetime.now(timezone.utc) - timedelta(seconds=STALE_THRESHOLD_SECONDS + 60)
+
+    await idempotency_service.accept_inbound_message(
+        db_session,
+        user_id=test_user.id,
+        phone_number_id=phone_number_id,
+        sender_wa_id=sender,
+        wa_message_id=wamid,
+        payload_ref=f"wa:{phone_number_id}:{wamid}",
+        received_at=received_at,
+        inbound_snapshot={
+            "metadata": {"phone_number_id": phone_number_id},
+            "messages": [
+                {
+                    "id": wamid,
+                    "from": sender,
+                    "timestamp": "1700000000",
+                    "type": "text",
+                    "text": {"body": "hello"},
+                }
+            ],
+            "contacts": [],
+        },
+    )
+    dispatch_calls = []
+
+    def _capture_dispatch(value, user_id=None, **_kwargs):
+        dispatch_calls.append((value, user_id))
+
+    result = await requeue_stale_inbound_events(
+        db_session,
+        dispatch=_capture_dispatch,
+    )
+    assert result["redispatched"] >= 1
+    assert dispatch_calls
+    assert dispatch_calls[0][0]["messages"][0]["id"] == wamid
+
+
+@pytest.mark.asyncio
+async def test_max_recovery_attempts_dead_letters(db_session, test_user):
+    from src.services.whatsapp_inbound_recovery import (
+        MAX_INBOUND_RECOVERY_ATTEMPTS,
+        requeue_stale_inbound_events,
+    )
+    from src.services.idempotency_service import STALE_THRESHOLD_SECONDS
+
+    wamid = "wamid.DEAD1"
+    phone_number_id = "recovery-pn"
+    sender = "254700000098"
+    received_at = datetime.now(timezone.utc) - timedelta(seconds=STALE_THRESHOLD_SECONDS + 60)
+
+    await idempotency_service.accept_inbound_message(
+        db_session,
+        user_id=test_user.id,
+        phone_number_id=phone_number_id,
+        sender_wa_id=sender,
+        wa_message_id=wamid,
+        payload_ref=f"wa:{phone_number_id}:{wamid}",
+        received_at=received_at,
+        inbound_snapshot={"metadata": {"phone_number_id": phone_number_id}, "messages": [], "contacts": []},
+    )
+    row = (
+        await db_session.execute(
+            select(ProcessedWebhookMessage).where(
+                ProcessedWebhookMessage.whatsapp_message_id == wamid
+            )
+        )
+    ).scalar_one()
+    row.recovery_attempts = MAX_INBOUND_RECOVERY_ATTEMPTS
+    row.received_at = received_at
+    await db_session.commit()
+
+    result = await requeue_stale_inbound_events(db_session, dispatch=lambda *a, **k: None)
+    assert result["dead_lettered"] >= 1
+
+    await db_session.refresh(row)
+    assert row.processing_status == "dead"
+    assert row.dead_letter_reason
+
+
+@pytest.mark.asyncio
+async def test_recovery_skips_when_fifo_lease_held(
+    db_session, test_user, lease_redis
+):
+    """Started rows are not stolen while another owner holds the FIFO lease."""
+    from src.services.idempotency_service import STALE_THRESHOLD_SECONDS, ClaimResult
+    from src.services.whatsapp_inbound_recovery import requeue_stale_inbound_events
+    from src.services.whatsapp_conversation_fifo import acquire_lease, conversation_key
+
+    wamid = "wamid.LEASE_BLOCK"
+    phone_number_id = "9033"
+    sender = "254711122233"
+    await idempotency_service.accept_inbound_message(
+        db_session,
+        user_id=test_user.id,
+        phone_number_id=phone_number_id,
+        sender_wa_id=sender,
+        wa_message_id=wamid,
+        payload_ref=f"wa:{phone_number_id}:{wamid}",
+        received_at=datetime.now(timezone.utc),
+    )
+    assert await idempotency_service.claim_message(db_session, test_user.id, wamid) == ClaimResult.CLAIMED
+    row = (
+        await db_session.execute(
+            select(ProcessedWebhookMessage).where(
+                ProcessedWebhookMessage.whatsapp_message_id == wamid
+            )
+        )
+    ).scalar_one()
+    row.created_at = datetime.utcnow() - timedelta(seconds=STALE_THRESHOLD_SECONDS + 30)
+    await db_session.commit()
+
+    key = conversation_key(test_user.id, phone_number_id, sender)
+    assert await acquire_lease(key, "owner-a", ttl_seconds=900) is True
+
+    result = await requeue_stale_inbound_events(db_session, dispatch=lambda *a, **k: None)
+    assert result.get("skipped_lease_held", 0) >= 1
