@@ -2412,6 +2412,68 @@ class CommerceComplaint(Base):
     user = relationship("User", foreign_keys=[user_id], backref="commerce_complaints")
 
 
+class CommerceWorkingMemorySnapshot(Base):
+    """Layer B working memory — latest structured snapshot per WhatsApp conversation."""
+
+    __tablename__ = "commerce_working_memory_snapshots"
+
+    user_id = Column(PG_UUID(as_uuid=True), ForeignKey("users.id"), primary_key=True)
+    conversation_id = Column(String(255), primary_key=True)
+    sequence = Column(BigInteger, nullable=False, server_default="0")
+    snapshot = Column(JSON, nullable=False, server_default="{}")
+    updated_at = Column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
+
+    user = relationship("User", foreign_keys=[user_id])
+
+    __table_args__ = (
+        Index(
+            "ix_commerce_wm_user_conv",
+            "user_id",
+            "conversation_id",
+        ),
+    )
+
+
+class CommerceEpisodicEvent(Base):
+    """Layer C append-only episodic turn events (inbound idempotent on wamid)."""
+
+    __tablename__ = "commerce_episodic_events"
+
+    id = Column(PG_UUID(as_uuid=True), primary_key=True, default=uuid.uuid4, index=True)
+    user_id = Column(PG_UUID(as_uuid=True), ForeignKey("users.id"), nullable=False, index=True)
+    conversation_id = Column(String(255), nullable=False, index=True)
+    sequence = Column(BigInteger, nullable=False)
+    event_type = Column(String(32), nullable=False)
+    provider_message_id = Column(String(128), nullable=True)
+    text = Column(Text, nullable=True)
+    payload = Column(JSON, nullable=True)
+    created_at = Column(DateTime(timezone=True), server_default=func.now())
+
+    user = relationship("User", foreign_keys=[user_id])
+
+    __table_args__ = (
+        Index(
+            "ix_commerce_episode_conv_seq",
+            "user_id",
+            "conversation_id",
+            "sequence",
+        ),
+        UniqueConstraint(
+            "user_id",
+            "conversation_id",
+            "sequence",
+            name="uq_commerce_episode_conv_sequence",
+        ),
+        UniqueConstraint(
+            "user_id",
+            "provider_message_id",
+            name="uq_commerce_episode_inbound_wamid",
+        ),
+    )
+
+
 class CommerceRefundAttempt(Base):
     """M-Pesa or offline refund attempt tied to a return."""
     __tablename__ = "commerce_refund_attempts"
