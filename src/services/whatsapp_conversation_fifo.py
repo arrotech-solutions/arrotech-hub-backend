@@ -20,11 +20,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 logger = logging.getLogger(__name__)
 
 # Redis lease TTL and idempotency stale reclaim for FIFO turns share FIFO_STALE_CLAIM_ALIGN_SECONDS.
-# Heartbeat renews every LEASE_HEARTBEAT_INTERVAL_SECONDS; failures abort the turn (see lease_lost).
+# Heartbeat renews every LEASE_HEARTBEAT_INTERVAL_SECONDS for the whole turn.
+# The first renew failure signals lease loss so the turn stops instead of continuing.
 DEFAULT_LEASE_TTL_SECONDS = 900
 LEASE_HEARTBEAT_INTERVAL_SECONDS = 180
-LEASE_RENEW_MAX_FAILURES = 3
-LEASE_RENEW_BACKOFF_SECONDS = 5
 FIFO_STALE_CLAIM_ALIGN_SECONDS = DEFAULT_LEASE_TTL_SECONDS
 _LEASE_PREFIX = "wa:fifo:lease:"
 
@@ -90,6 +89,71 @@ async def renew_lease(key: str, owner: str, *, ttl_seconds: int) -> bool:
     return await asyncio.to_thread(_renew)
 
 
+async def get_lease_owner(key: str) -> Optional[str]:
+    """Return the owner token if a live FIFO lease exists, else None."""
+    redis_client = _lease_redis_client()
+    if redis_client is None:
+        return None
+    lease_key = _lease_redis_key(key)
+
+    def _get():
+        value = redis_client.get(lease_key)
+        if value is None:
+            return None
+        if isinstance(value, bytes):
+            return value.decode()
+        return str(value)
+
+    try:
+        return await asyncio.to_thread(_get)
+    except Exception:
+        logger.warning("[FIFO] lease owner read failed for %s", key, exc_info=True)
+        return None
+
+
+class FifoLeaseLost(Exception):
+    """Raised when this turn no longer holds the conversation lease."""
+
+
+async def run_until_lease_lost(awaitable, lease_lost: Optional[asyncio.Event]):
+    """Await ``awaitable`` until it finishes or ``lease_lost`` is set.
+
+    On lease loss the in-flight task is cancelled and ``FifoLeaseLost`` is raised
+    so the caller can stop without completing the turn.
+    """
+    if lease_lost is None:
+        return await awaitable
+    if lease_lost.is_set():
+        if asyncio.iscoroutine(awaitable):
+            awaitable.close()
+        raise FifoLeaseLost()
+
+    work = asyncio.ensure_future(awaitable)
+    watcher = asyncio.create_task(lease_lost.wait())
+    try:
+        done, _pending = await asyncio.wait(
+            {work, watcher},
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+        if work in done:
+            if not watcher.done():
+                watcher.cancel()
+            return work.result()
+        work.cancel()
+        try:
+            await work
+        except asyncio.CancelledError:
+            pass
+        raise FifoLeaseLost()
+    finally:
+        if not watcher.done():
+            watcher.cancel()
+            try:
+                await watcher
+            except asyncio.CancelledError:
+                pass
+
+
 async def lease_heartbeat_loop(
     conv_key: str,
     owner: str,
@@ -99,29 +163,33 @@ async def lease_heartbeat_loop(
     ttl_seconds: int = DEFAULT_LEASE_TTL_SECONDS,
     interval_seconds: int = LEASE_HEARTBEAT_INTERVAL_SECONDS,
 ) -> None:
-    """Renew Redis lease periodically; set ``lease_lost`` when renew fails repeatedly."""
-    failures = 0
+    """Renew the Redis lease until ``stop`` or the first renew failure.
+
+    A failed or errored renew sets ``lease_lost`` immediately so the turn can
+    stop while it still owns the in-flight work, including during the agent call.
+    """
     while not stop.is_set():
         try:
             await asyncio.wait_for(stop.wait(), timeout=interval_seconds)
             return
         except asyncio.TimeoutError:
+            pass
+        try:
             renewed = await renew_lease(conv_key, owner, ttl_seconds=ttl_seconds)
-            if renewed:
-                failures = 0
-                continue
-            failures += 1
-            logger.warning(
-                "[FIFO] heartbeat renew failed for %s (attempt %s)",
-                conv_key,
-                failures,
-            )
-            if failures >= LEASE_RENEW_MAX_FAILURES:
-                if lease_lost is not None:
-                    lease_lost.set()
-                logger.error("[FIFO] heartbeat stopping turn — lease lost for %s", conv_key)
-                return
-            await asyncio.sleep(LEASE_RENEW_BACKOFF_SECONDS * failures)
+        except Exception:
+            logger.exception("[FIFO] heartbeat renew error for %s", conv_key)
+            renewed = False
+        if stop.is_set():
+            return
+        if renewed:
+            continue
+        if lease_lost is not None:
+            lease_lost.set()
+        logger.error(
+            "[FIFO] heartbeat stopping turn — lease renew failed for %s",
+            conv_key,
+        )
+        return
 
 
 async def release_lease(key: str, owner: str) -> None:

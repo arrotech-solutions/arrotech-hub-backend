@@ -983,7 +983,7 @@ async def background_process_message(
                 try:
                     from ..services.idempotency_service import idempotency_service, ClaimResult
                     claim = await idempotency_service.claim_message(
-                        db, user_id, meta_message_id
+                        db, user_id, meta_message_id, lease_owner=fifo_owner_for_lease
                     )
                     if claim == ClaimResult.ALREADY_COMPLETED:
                         logger.info(
@@ -1015,6 +1015,14 @@ async def background_process_message(
                                     "[WHATSAPP WEBHOOK BG] FIFO lease lost after claim %s",
                                     meta_message_id,
                                 )
+                                if fifo_lease_lost is not None:
+                                    fifo_lease_lost.set()
+                                try:
+                                    await idempotency_service.mark_failed(
+                                        db, user_id, meta_message_id
+                                    )
+                                except Exception:
+                                    pass
                                 return
                 except Exception as idemp_err:
                     # If the idempotency check itself fails (e.g. table doesn't
@@ -1187,13 +1195,25 @@ async def background_process_message(
             except Exception as e:
                 logger.warning(f"[WHATSAPP WEBHOOK BG] Agent workflow check failed: {e}")
 
-            # Skip auto-reply when a conversational ordering workflow is active
+            from ..services.whatsapp_conversation_fifo import (
+                FifoLeaseLost,
+                run_until_lease_lost,
+            )
+
+            # Skip auto-reply when a conversational ordering workflow is active.
+            # Side effects race the lease heartbeat so a renew failure cancels them.
+            lease_aborted = False
             if not has_agent_workflow:
                 try:
                     from ..services.whatsapp_auto_reply import auto_reply_engine
-                    await auto_reply_engine.process_incoming_message(
-                        db, user_id, contact, message
+                    await run_until_lease_lost(
+                        auto_reply_engine.process_incoming_message(
+                            db, user_id, contact, message
+                        ),
+                        fifo_lease_lost,
                     )
+                except FifoLeaseLost:
+                    lease_aborted = True
                 except Exception as e:
                     logger.error(f"[WHATSAPP WEBHOOK BG] Auto-reply error: {e}")
             else:
@@ -1203,15 +1223,37 @@ async def background_process_message(
 
             # Trigger workflow automation (always — cart commands handled inside agent).
             # A failed turn stays reprocessable. Do not mark the wamid completed.
+            # The heartbeat keeps renewing during this call; renew failure cancels it.
             workflow_failed = False
-            try:
-                from ..services.whatsapp_workflow_trigger import WhatsAppWorkflowTrigger
-                await WhatsAppWorkflowTrigger.on_message_received(
-                    user_id, contact, message
+            if not lease_aborted:
+                try:
+                    from ..services.whatsapp_workflow_trigger import WhatsAppWorkflowTrigger
+                    await run_until_lease_lost(
+                        WhatsAppWorkflowTrigger.on_message_received(
+                            user_id, contact, message
+                        ),
+                        fifo_lease_lost,
+                    )
+                except FifoLeaseLost:
+                    lease_aborted = True
+                except Exception as e:
+                    logger.error(f"[WHATSAPP WEBHOOK BG] Workflow trigger error: {e}")
+                    workflow_failed = True
+
+            if lease_aborted:
+                logger.warning(
+                    "[WHATSAPP WEBHOOK BG] FIFO lease lost during turn — stopping %s",
+                    meta_message_id,
                 )
-            except Exception as e:
-                logger.error(f"[WHATSAPP WEBHOOK BG] Workflow trigger error: {e}")
-                workflow_failed = True
+                if meta_message_id:
+                    try:
+                        from ..services.idempotency_service import idempotency_service
+                        await idempotency_service.mark_failed(
+                            db, user_id, meta_message_id
+                        )
+                    except Exception:
+                        pass
+                return
 
             # ── Idempotency Phase 2: completed only when the turn finished ──
             if meta_message_id:

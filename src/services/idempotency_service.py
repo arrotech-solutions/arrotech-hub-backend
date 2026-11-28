@@ -171,11 +171,29 @@ class IdempotencyService:
             return True
         return False
 
+    async def _other_owner_holds_fifo_lease(self, row, lease_owner: Optional[str]) -> bool:
+        """True when a different worker still holds this conversation's FIFO lease."""
+        phone = (getattr(row, "phone_number_id", None) or "").strip()
+        sender = (getattr(row, "sender_wa_id", None) or "").strip()
+        if not phone or not sender or getattr(row, "user_id", None) is None:
+            return False
+        from .whatsapp_conversation_fifo import conversation_key, get_lease_owner
+
+        holder = await get_lease_owner(
+            conversation_key(row.user_id, phone, sender)
+        )
+        if not holder:
+            return False
+        if lease_owner and holder == lease_owner:
+            return False
+        return True
+
     async def claim_message(
         self,
         db: AsyncSession,
         user_id,
         wa_message_id: str,
+        lease_owner: Optional[str] = None,
     ) -> ClaimResult:
         """Attempt to claim a message for processing.
 
@@ -236,6 +254,13 @@ class IdempotencyService:
 
             # 'failed' → allow retry by resetting to 'started'
             if status == "failed":
+                if await self._other_owner_holds_fifo_lease(row, lease_owner):
+                    logger.info(
+                        "[IDEMPOTENCY] Not reclaiming failed message %s; "
+                        "FIFO lease held by another owner",
+                        wa_message_id,
+                    )
+                    return ClaimResult.ALREADY_IN_PROGRESS
                 row.processing_status = "started"
                 row.created_at = datetime.utcnow()
                 await db.commit()
@@ -249,6 +274,13 @@ class IdempotencyService:
             if status == "started":
                 age = datetime.utcnow() - (row.created_at.replace(tzinfo=None) if row.created_at else datetime.utcnow())
                 if age > timedelta(seconds=STALE_THRESHOLD_SECONDS):
+                    if await self._other_owner_holds_fifo_lease(row, lease_owner):
+                        logger.info(
+                            "[IDEMPOTENCY] Not reclaiming stale message %s; "
+                            "FIFO lease held by another owner",
+                            wa_message_id,
+                        )
+                        return ClaimResult.ALREADY_IN_PROGRESS
                     # Stale — previous worker likely crashed; reclaim
                     row.created_at = datetime.utcnow()
                     await db.commit()

@@ -2,14 +2,14 @@
 
 import asyncio
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
 
 import pytest
 from sqlalchemy import select
 
 from src.models import ProcessedWebhookMessage
-from src.services.idempotency_service import AcceptResult, idempotency_service
+from src.services.idempotency_service import AcceptResult, ClaimResult, idempotency_service
 from src.services.whatsapp_conversation_fifo import (
     DEFAULT_LEASE_TTL_SECONDS,
     acquire_lease,
@@ -592,3 +592,286 @@ async def test_missing_identity_defers_without_lease(db_session, test_user, leas
     )
     assert gate.proceed is False
     assert gate.reason == "incomplete_conversation_identity"
+
+
+@pytest.mark.asyncio
+async def test_active_lease_blocks_other_owner_stale_reclaim(
+    db_session, test_user, async_engine, lease_redis
+):
+    """Owner B must not STALE_RETRY or process a message while owner A holds the FIFO lease.
+
+    Production break: claim_message reclaims a started row older than
+    STALE_THRESHOLD even when another owner still holds the Redis lease, and a
+    second worker then treats that reclaim as permission to process.
+    """
+    from unittest.mock import AsyncMock
+
+    from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+    from src.models import WhatsAppContact, WhatsAppMessage
+    from src.routers.whatsapp_webhook import background_process_message
+    from src.services.idempotency_service import STALE_THRESHOLD_SECONDS
+    from src.services.whatsapp_workflow_trigger import WhatsAppWorkflowTrigger
+
+    phone_number_id = "9030"
+    sender = "254788888888"
+    wamid = "wamid.STALE_HELD"
+    await idempotency_service.accept_inbound_message(
+        db_session,
+        user_id=test_user.id,
+        phone_number_id=phone_number_id,
+        sender_wa_id=sender,
+        wa_message_id=wamid,
+        payload_ref=f"wa:{phone_number_id}:{wamid}",
+        received_at=datetime(2026, 3, 1, 8, 0, tzinfo=timezone.utc),
+    )
+    assert (
+        await idempotency_service.claim_message(db_session, test_user.id, wamid)
+        == ClaimResult.CLAIMED
+    )
+    row = (
+        await db_session.execute(
+            select(ProcessedWebhookMessage).where(
+                ProcessedWebhookMessage.whatsapp_message_id == wamid
+            )
+        )
+    ).scalar_one()
+    row.created_at = datetime.utcnow() - timedelta(seconds=STALE_THRESHOLD_SECONDS + 30)
+    await db_session.commit()
+
+    key = conversation_key(test_user.id, phone_number_id, sender)
+    assert await acquire_lease(key, "owner-a", ttl_seconds=900) is True
+
+    stolen = await idempotency_service.claim_message(
+        db_session, test_user.id, wamid, lease_owner="owner-b"
+    )
+    assert stolen == ClaimResult.ALREADY_IN_PROGRESS
+    await db_session.refresh(row)
+    assert row.processing_status == "started"
+    claim_age = datetime.utcnow() - row.created_at.replace(tzinfo=None)
+    assert claim_age.total_seconds() > STALE_THRESHOLD_SECONDS
+
+    contact = WhatsAppContact(
+        user_id=test_user.id,
+        phone_number=sender,
+        name="Buyer",
+    )
+    db_session.add(contact)
+    await db_session.commit()
+    await db_session.refresh(contact)
+    msg = WhatsAppMessage(
+        user_id=test_user.id,
+        contact_id=contact.id,
+        direction="incoming",
+        message_type="text",
+        content="one",
+        whatsapp_message_id=wamid,
+        status="delivered",
+    )
+    db_session.add(msg)
+    await db_session.commit()
+    await db_session.refresh(msg)
+
+    workflow_mock = AsyncMock()
+    maker = async_sessionmaker(
+        async_engine,
+        class_=AsyncSession,
+        expire_on_commit=False,
+        autocommit=False,
+        autoflush=False,
+    )
+    with patch(
+        "src.routers.whatsapp_webhook.get_session_maker",
+        return_value=maker,
+    ), patch.object(
+        WhatsAppWorkflowTrigger,
+        "has_active_conversational_agent",
+        new=AsyncMock(return_value=True),
+    ), patch.object(
+        WhatsAppWorkflowTrigger,
+        "on_message_received",
+        workflow_mock,
+    ), patch(
+        "src.services.whatsapp_service.WhatsAppService.mark_message_read",
+        new=AsyncMock(return_value=None),
+    ):
+        await background_process_message(
+            test_user.id,
+            contact.id,
+            msg.id,
+            lease_owner="owner-b",
+        )
+
+    workflow_mock.assert_not_called()
+    await db_session.refresh(row)
+    assert row.processing_status == "started"
+    assert lease_redis.get(f"wa:fifo:lease:{key}") == "owner-a"
+
+    await release_lease(key, "owner-a")
+    assert await acquire_lease(key, "owner-b", ttl_seconds=900) is True
+    reclaimed = await idempotency_service.claim_message(
+        db_session, test_user.id, wamid, lease_owner="owner-b"
+    )
+    assert reclaimed == ClaimResult.STALE_RETRY
+
+
+@pytest.mark.asyncio
+async def test_heartbeat_signals_lease_lost_on_renew_failure(lease_redis):
+    """A failed renew must signal lease loss on the first failure, not after backoff."""
+    from src.services.whatsapp_conversation_fifo import lease_heartbeat_loop
+
+    key = "wa:test:conv:hb-fail"
+    owner = "owner-a"
+    assert await acquire_lease(key, owner, ttl_seconds=60) is True
+    stop = asyncio.Event()
+    lost = asyncio.Event()
+
+    async def _renew_fails(_key, _owner, *, ttl_seconds):
+        return False
+
+    with patch(
+        "src.services.whatsapp_conversation_fifo.renew_lease",
+        side_effect=_renew_fails,
+    ):
+        task = asyncio.create_task(
+            lease_heartbeat_loop(key, owner, stop, lost, interval_seconds=0.01)
+        )
+        try:
+            try:
+                await asyncio.wait_for(lost.wait(), timeout=0.5)
+            except asyncio.TimeoutError:
+                pass
+        finally:
+            stop.set()
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+    assert lost.is_set()
+
+
+@pytest.mark.asyncio
+async def test_renew_failure_during_agent_stops_turn(
+    db_session, test_user, async_engine, lease_redis
+):
+    """Renew failure while the agent is running must stop the turn and stay retryable.
+
+    Production break: lease_lost is read only before on_message_received, and the
+    heartbeat waits out renew backoff, so the agent finishes and the wamid is
+    marked completed after the lease renew has already failed.
+    """
+    from unittest.mock import AsyncMock
+
+    from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+    import src.services.whatsapp_conversation_fifo as fifo_mod
+    from src.models import WhatsAppContact, WhatsAppMessage
+    from src.routers.whatsapp_webhook import background_process_message
+    from src.services.whatsapp_workflow_trigger import WhatsAppWorkflowTrigger
+
+    phone_number_id = "9031"
+    sender = "254799999999"
+    wamid = "wamid.RENEW_LOST"
+    await idempotency_service.accept_inbound_message(
+        db_session,
+        user_id=test_user.id,
+        phone_number_id=phone_number_id,
+        sender_wa_id=sender,
+        wa_message_id=wamid,
+        payload_ref=f"wa:{phone_number_id}:{wamid}",
+        received_at=datetime(2026, 3, 2, 8, 0, tzinfo=timezone.utc),
+    )
+    contact = WhatsAppContact(
+        user_id=test_user.id,
+        phone_number=sender,
+        name="Buyer",
+    )
+    db_session.add(contact)
+    await db_session.commit()
+    await db_session.refresh(contact)
+    msg = WhatsAppMessage(
+        user_id=test_user.id,
+        contact_id=contact.id,
+        direction="incoming",
+        message_type="text",
+        content="hello",
+        whatsapp_message_id=wamid,
+        status="delivered",
+    )
+    db_session.add(msg)
+    await db_session.commit()
+    await db_session.refresh(msg)
+
+    agent_entered = asyncio.Event()
+    agent_finished = asyncio.Event()
+    renews_during_agent = {"n": 0}
+
+    async def _renew(key, owner, *, ttl_seconds):
+        if agent_entered.is_set():
+            renews_during_agent["n"] += 1
+            return False
+        return True
+
+    async def _agent(*_args, **_kwargs):
+        agent_entered.set()
+        await asyncio.sleep(2)
+        agent_finished.set()
+
+    orig_wait_for = fifo_mod.asyncio.wait_for
+
+    async def _fast_heartbeat_wait(awaitable, timeout=None):
+        if timeout == fifo_mod.LEASE_HEARTBEAT_INTERVAL_SECONDS:
+            timeout = 0.05
+        return await orig_wait_for(awaitable, timeout)
+
+    maker = async_sessionmaker(
+        async_engine,
+        class_=AsyncSession,
+        expire_on_commit=False,
+        autocommit=False,
+        autoflush=False,
+    )
+    with patch(
+        "src.routers.whatsapp_webhook.get_session_maker",
+        return_value=maker,
+    ), patch(
+        "src.services.whatsapp_conversation_fifo.renew_lease",
+        side_effect=_renew,
+    ), patch(
+        "src.services.whatsapp_conversation_fifo.asyncio.wait_for",
+        side_effect=_fast_heartbeat_wait,
+    ), patch.object(
+        WhatsAppWorkflowTrigger,
+        "has_active_conversational_agent",
+        new=AsyncMock(return_value=True),
+    ), patch.object(
+        WhatsAppWorkflowTrigger,
+        "on_message_received",
+        side_effect=_agent,
+    ), patch(
+        "src.services.whatsapp_service.WhatsAppService.mark_message_read",
+        new=AsyncMock(return_value=None),
+    ):
+        await background_process_message(
+            test_user.id,
+            contact.id,
+            msg.id,
+            lease_owner="owner-a",
+        )
+
+    assert renews_during_agent["n"] >= 1
+    assert not agent_finished.is_set()
+    row = (
+        await db_session.execute(
+            select(ProcessedWebhookMessage).where(
+                ProcessedWebhookMessage.whatsapp_message_id == wamid
+            )
+        )
+    ).scalar_one()
+    await db_session.refresh(row)
+    assert row.processing_status == "failed"
+    assert (
+        await idempotency_service.claim_message(db_session, test_user.id, wamid)
+        == ClaimResult.STALE_RETRY
+    )
