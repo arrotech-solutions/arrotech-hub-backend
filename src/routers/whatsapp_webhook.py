@@ -899,62 +899,60 @@ async def background_process_message(
             meta_message_id = message.whatsapp_message_id or ""
 
             if meta_message_id:
-                from ..models import ProcessedWebhookMessage
                 from ..services.whatsapp_conversation_fifo import (
+                    DEFAULT_LEASE_TTL_SECONDS,
                     conversation_key,
                     evaluate_fifo_gate,
                     make_worker_owner,
+                    renew_lease,
+                    resolve_inbound_event_identity,
                 )
 
-                sender_wa_id = (contact.phone_number or message.from_number or "").strip()
-                phone_number_id = ""
-                pw_row = (
-                    await db.execute(
-                        select(ProcessedWebhookMessage).where(
-                            ProcessedWebhookMessage.user_id == user_id,
-                            ProcessedWebhookMessage.whatsapp_message_id == meta_message_id,
+                fallback_sender = (contact.phone_number or "").strip()
+                fallback_phone = ""
+                try:
+                    from ..models import Connection
+
+                    conn_res = await db.execute(
+                        select(Connection).filter(
+                            Connection.user_id == user_id,
+                            Connection.platform == "whatsapp",
+                            Connection.status == "active",
                         )
                     )
-                ).scalar_one_or_none()
-                if pw_row and pw_row.phone_number_id:
-                    phone_number_id = pw_row.phone_number_id
-                if not phone_number_id:
-                    try:
-                        from ..models import Connection
+                    conn = conn_res.scalars().first()
+                    if conn and conn.config:
+                        fallback_phone = conn.config.get("phone_number_id") or ""
+                except Exception:
+                    pass
 
-                        conn_res = await db.execute(
-                            select(Connection).filter(
-                                Connection.user_id == user_id,
-                                Connection.platform == "whatsapp",
-                                Connection.status == "active",
-                            )
-                        )
-                        conn = conn_res.scalars().first()
-                        if conn and conn.config:
-                            phone_number_id = conn.config.get("phone_number_id") or ""
-                    except Exception:
-                        pass
-
-                if sender_wa_id and phone_number_id:
-                    fifo_owner_for_lease = lease_owner or make_worker_owner()
+                auth_phone, auth_sender = await resolve_inbound_event_identity(
+                    db,
+                    user_id,
+                    meta_message_id,
+                    fallback_phone_number_id=fallback_phone,
+                    fallback_sender_wa_id=fallback_sender,
+                )
+                fifo_owner_for_lease = lease_owner or make_worker_owner()
+                gate = await evaluate_fifo_gate(
+                    db,
+                    user_id=user_id,
+                    phone_number_id=auth_phone or fallback_phone,
+                    sender_wa_id=auth_sender or fallback_sender,
+                    wa_message_id=meta_message_id,
+                    owner=fifo_owner_for_lease,
+                )
+                if not gate.proceed:
+                    logger.info(
+                        "[WHATSAPP WEBHOOK BG] FIFO defer %s (%s)",
+                        meta_message_id,
+                        gate.reason,
+                    )
+                    return
+                if auth_phone and auth_sender:
                     conv_key_for_lease = conversation_key(
-                        user_id, phone_number_id, sender_wa_id
+                        user_id, auth_phone, auth_sender
                     )
-                    gate = await evaluate_fifo_gate(
-                        db,
-                        user_id=user_id,
-                        phone_number_id=phone_number_id,
-                        sender_wa_id=sender_wa_id,
-                        wa_message_id=meta_message_id,
-                        owner=fifo_owner_for_lease,
-                    )
-                    if not gate.proceed:
-                        logger.info(
-                            "[WHATSAPP WEBHOOK BG] FIFO defer %s (%s)",
-                            meta_message_id,
-                            gate.reason,
-                        )
-                        return
 
             # ── Idempotency Layer 2: two-phase claim prevents duplicate processing ──
             # Phase 1: INSERT with processing_status='started' (or skip if already
@@ -990,6 +988,18 @@ async def background_process_message(
                             "[WHATSAPP WEBHOOK BG] Idempotency: claimed message %s (result=%s)",
                             meta_message_id, claim.value,
                         )
+                        if conv_key_for_lease and fifo_owner_for_lease:
+                            renewed = await renew_lease(
+                                conv_key_for_lease,
+                                fifo_owner_for_lease,
+                                ttl_seconds=DEFAULT_LEASE_TTL_SECONDS,
+                            )
+                            if not renewed:
+                                logger.warning(
+                                    "[WHATSAPP WEBHOOK BG] FIFO lease lost after claim %s",
+                                    meta_message_id,
+                                )
+                                return
                 except Exception as idemp_err:
                     # If the idempotency check itself fails (e.g. table doesn't
                     # exist yet during migration rollout), log and continue

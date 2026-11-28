@@ -2154,6 +2154,13 @@ class ProcessedWebhookMessage(Base):
     __table_args__ = (
         UniqueConstraint("user_id", "whatsapp_message_id", name="uq_processed_user_wa_msg"),
         Index("ix_processed_webhook_created_at", "created_at"),
+        Index(
+            "ix_processed_webhook_conv_seq",
+            "user_id",
+            "phone_number_id",
+            "sender_wa_id",
+            "conversation_sequence",
+        ),
     )
 
 

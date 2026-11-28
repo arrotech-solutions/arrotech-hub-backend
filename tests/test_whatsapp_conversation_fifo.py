@@ -11,11 +11,14 @@ from sqlalchemy import select
 from src.models import ProcessedWebhookMessage
 from src.services.idempotency_service import AcceptResult, idempotency_service
 from src.services.whatsapp_conversation_fifo import (
+    DEFAULT_LEASE_TTL_SECONDS,
     acquire_lease,
     conversation_key,
+    evaluate_fifo_gate,
     is_lowest_unprocessed_sequence,
     reclaim_expired_leases,
     release_lease,
+    renew_lease,
 )
 
 
@@ -61,6 +64,15 @@ class _InMemoryLeaseRedis:
             return -2
         return int(remaining)
 
+    def expire(self, key, seconds):
+        if key not in self._store:
+            return False
+        import time
+
+        value, _ = self._store[key]
+        self._store[key] = (value, time.time() + seconds)
+        return True
+
     def delete(self, key):
         if key in self._store:
             del self._store[key]
@@ -102,6 +114,12 @@ def test_conversation_key_includes_tenant_and_sender():
     assert str(uid) in k1
 
 
+def test_default_lease_ttl_exceeds_stale_claim_window():
+    from src.services.idempotency_service import STALE_THRESHOLD_SECONDS
+
+    assert DEFAULT_LEASE_TTL_SECONDS > STALE_THRESHOLD_SECONDS
+
+
 @pytest.mark.asyncio
 async def test_only_one_worker_acquires_lease(lease_redis):
     key = "wa:test:conv:1"
@@ -112,6 +130,18 @@ async def test_only_one_worker_acquires_lease(lease_redis):
     await release_lease(key, "worker-a")
     c = await acquire_lease(key, "worker-b", ttl_seconds=60)
     assert c is True
+
+
+@pytest.mark.asyncio
+async def test_renew_lease_extends_holder(lease_redis):
+    key = "wa:test:conv:renew"
+    owner = "worker-renew"
+    assert await acquire_lease(key, owner, ttl_seconds=2) is True
+    assert await renew_lease(key, owner, ttl_seconds=60) is True
+    assert await acquire_lease(key, "other", ttl_seconds=60) is False
+    await asyncio.sleep(2.1)
+    lease_key = f"wa:fifo:lease:{key}"
+    assert lease_redis.get(lease_key) is not None
 
 
 @pytest.mark.asyncio
@@ -137,7 +167,7 @@ async def test_accept_assigns_monotonic_sequence_per_conversation(db_session, te
     sender = "254711111111"
     received_at = datetime(2026, 6, 1, tzinfo=timezone.utc)
 
-    for idx, wamid in enumerate(["wamid.SEQ1", "wamid.SEQ2", "wamid.SEQ3"]):
+    for wamid in ["wamid.SEQ1", "wamid.SEQ2", "wamid.SEQ3"]:
         result = await idempotency_service.accept_inbound_message(
             db_session,
             user_id=test_user.id,
@@ -180,11 +210,161 @@ async def test_lower_sequence_must_process_before_higher(db_session, test_user, 
             received_at=received_at,
         )
 
-    ck = conversation_key(test_user.id, phone_number_id, sender)
     assert await is_lowest_unprocessed_sequence(
-        db_session, test_user.id, phone_number_id, sender, sequence=1
+        db_session,
+        test_user.id,
+        phone_number_id,
+        sender,
+        sequence=1,
+        wa_message_id="wamid.FIFO_A",
     )
     assert not await is_lowest_unprocessed_sequence(
-        db_session, test_user.id, phone_number_id, sender, sequence=2
+        db_session,
+        test_user.id,
+        phone_number_id,
+        sender,
+        sequence=2,
+        wa_message_id="wamid.FIFO_B",
     )
-    assert await acquire_lease(ck, "worker-1", ttl_seconds=60)
+
+
+@pytest.mark.asyncio
+async def test_evaluate_fifo_gate_lower_sequence_first(db_session, test_user, lease_redis):
+    phone_number_id = "9010"
+    sender = "254733333333"
+    received_at = datetime(2026, 6, 1, tzinfo=timezone.utc)
+    for wamid in ["wamid.GATE_1", "wamid.GATE_2"]:
+        await idempotency_service.accept_inbound_message(
+            db_session,
+            user_id=test_user.id,
+            phone_number_id=phone_number_id,
+            sender_wa_id=sender,
+            wa_message_id=wamid,
+            payload_ref=f"wa:{phone_number_id}:{wamid}",
+            received_at=received_at,
+        )
+
+    head = await evaluate_fifo_gate(
+        db_session,
+        user_id=test_user.id,
+        phone_number_id=phone_number_id,
+        sender_wa_id=sender,
+        wa_message_id="wamid.GATE_1",
+        owner="worker-head",
+    )
+    tail = await evaluate_fifo_gate(
+        db_session,
+        user_id=test_user.id,
+        phone_number_id=phone_number_id,
+        sender_wa_id=sender,
+        wa_message_id="wamid.GATE_2",
+        owner="worker-tail",
+    )
+    assert head.proceed is True
+    assert tail.proceed is False
+    assert tail.reason == "not_head_of_queue"
+
+
+@pytest.mark.asyncio
+async def test_null_sequence_does_not_bypass_gate(db_session, test_user, lease_redis):
+    phone_number_id = "9011"
+    sender = "254744444444"
+    row = ProcessedWebhookMessage(
+        id=uuid.uuid4(),
+        user_id=test_user.id,
+        whatsapp_message_id="wamid.LEGACY_NULL",
+        processing_status="pending",
+        phone_number_id=phone_number_id,
+        sender_wa_id=sender,
+        conversation_sequence=None,
+    )
+    db_session.add(row)
+    await db_session.commit()
+
+    gate = await evaluate_fifo_gate(
+        db_session,
+        user_id=test_user.id,
+        phone_number_id=phone_number_id,
+        sender_wa_id=sender,
+        wa_message_id="wamid.LEGACY_NULL",
+        owner="worker-legacy",
+    )
+    assert gate.proceed is True
+    refreshed = (
+        await db_session.execute(
+            select(ProcessedWebhookMessage).where(
+                ProcessedWebhookMessage.whatsapp_message_id == "wamid.LEGACY_NULL"
+            )
+        )
+    ).scalar_one()
+    assert refreshed.conversation_sequence == 1
+
+
+@pytest.mark.asyncio
+async def test_wrong_sender_fallback_defers_when_row_has_no_sender(
+    db_session, test_user, lease_redis
+):
+    phone_number_id = "9012"
+    row = ProcessedWebhookMessage(
+        id=uuid.uuid4(),
+        user_id=test_user.id,
+        whatsapp_message_id="wamid.SENDER_GAP",
+        processing_status="pending",
+        phone_number_id=phone_number_id,
+        sender_wa_id=None,
+        conversation_sequence=1,
+    )
+    db_session.add(row)
+    await db_session.commit()
+
+    gate = await evaluate_fifo_gate(
+        db_session,
+        user_id=test_user.id,
+        phone_number_id=phone_number_id,
+        sender_wa_id="254799999999",
+        wa_message_id="wamid.SENDER_GAP",
+        owner="worker-wrong",
+    )
+    assert gate.proceed is False
+    assert gate.reason == "missing_inbound_event"
+
+
+@pytest.mark.asyncio
+async def test_evaluate_uses_accept_sender_not_mismatched_hint(
+    db_session, test_user, lease_redis
+):
+    phone_number_id = "9013"
+    sender = "254766666666"
+    received_at = datetime(2026, 6, 1, tzinfo=timezone.utc)
+    await idempotency_service.accept_inbound_message(
+        db_session,
+        user_id=test_user.id,
+        phone_number_id=phone_number_id,
+        sender_wa_id=sender,
+        wa_message_id="wamid.AUTH_SENDER",
+        payload_ref=f"wa:{phone_number_id}:wamid.AUTH_SENDER",
+        received_at=received_at,
+    )
+    gate = await evaluate_fifo_gate(
+        db_session,
+        user_id=test_user.id,
+        phone_number_id=phone_number_id,
+        sender_wa_id="254700000000",
+        wa_message_id="wamid.AUTH_SENDER",
+        owner="worker-auth",
+    )
+    assert gate.proceed is True
+
+
+@pytest.mark.asyncio
+async def test_missing_identity_defers_without_lease(db_session, test_user, lease_redis):
+    gate = await evaluate_fifo_gate(
+        db_session,
+        user_id=test_user.id,
+        phone_number_id="",
+        sender_wa_id="",
+        wa_message_id="wamid.NONE",
+        owner="worker-x",
+    )
+    assert gate.proceed is False
+    assert gate.reason == "incomplete_conversation_identity"
