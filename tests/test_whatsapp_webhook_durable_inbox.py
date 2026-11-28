@@ -354,7 +354,81 @@ async def test_max_recovery_attempts_dead_letters(db_session, test_user):
 
     await db_session.refresh(row)
     assert row.processing_status == "dead"
-    assert row.dead_letter_reason
+    assert "missing_snapshot" in (row.dead_letter_reason or "")
+
+
+@pytest.mark.asyncio
+async def test_mark_completed_wins_over_erroneous_mark_dead(db_session, test_user):
+    wamid = "wamid.COMPLETE_WINS"
+    await idempotency_service.accept_inbound_message(
+        db_session,
+        user_id=test_user.id,
+        phone_number_id="pn",
+        sender_wa_id="254700000001",
+        wa_message_id=wamid,
+        payload_ref=f"wa:pn:{wamid}",
+        received_at=datetime.now(timezone.utc),
+    )
+    await idempotency_service.mark_completed(db_session, test_user.id, wamid)
+    dead = await idempotency_service.mark_dead(
+        db_session, test_user.id, wamid, "inbound_recovery_max_attempts"
+    )
+    assert dead is False
+    row = (
+        await db_session.execute(
+            select(ProcessedWebhookMessage).where(
+                ProcessedWebhookMessage.whatsapp_message_id == wamid
+            )
+        )
+    ).scalar_one()
+    assert row.processing_status == "completed"
+
+
+@pytest.mark.asyncio
+async def test_recovery_skips_pending_when_fifo_lease_held(
+    db_session, test_user, lease_redis
+):
+    from src.services.idempotency_service import STALE_THRESHOLD_SECONDS
+    from src.services.whatsapp_inbound_recovery import requeue_stale_inbound_events
+    from src.services.whatsapp_conversation_fifo import acquire_lease, conversation_key
+
+    wamid = "wamid.PENDING_HELD"
+    phone_number_id = "9034"
+    sender = "254733344455"
+    received_at = datetime.now(timezone.utc) - timedelta(
+        seconds=STALE_THRESHOLD_SECONDS + 60
+    )
+    await idempotency_service.accept_inbound_message(
+        db_session,
+        user_id=test_user.id,
+        phone_number_id=phone_number_id,
+        sender_wa_id=sender,
+        wa_message_id=wamid,
+        payload_ref=f"wa:{phone_number_id}:{wamid}",
+        received_at=received_at,
+        inbound_snapshot={
+            "metadata": {"phone_number_id": phone_number_id},
+            "messages": [
+                {
+                    "id": wamid,
+                    "from": sender,
+                    "type": "text",
+                    "text": {"body": "hi"},
+                }
+            ],
+            "contacts": [],
+        },
+    )
+    key = conversation_key(test_user.id, phone_number_id, sender)
+    assert await acquire_lease(key, "owner-pending", ttl_seconds=900) is True
+    dispatch_calls = []
+
+    def _noop(*_a, **_k):
+        dispatch_calls.append(1)
+
+    result = await requeue_stale_inbound_events(db_session, dispatch=_noop)
+    assert result.get("skipped_lease_held", 0) >= 1
+    assert not dispatch_calls
 
 
 @pytest.mark.asyncio
@@ -386,7 +460,11 @@ async def test_recovery_skips_when_fifo_lease_held(
             )
         )
     ).scalar_one()
-    row.created_at = datetime.utcnow() - timedelta(seconds=STALE_THRESHOLD_SECONDS + 30)
+    stale_at = datetime.now(timezone.utc) - timedelta(
+        seconds=STALE_THRESHOLD_SECONDS + 30
+    )
+    row.created_at = stale_at
+    row.received_at = stale_at
     await db_session.commit()
 
     key = conversation_key(test_user.id, phone_number_id, sender)
@@ -394,3 +472,49 @@ async def test_recovery_skips_when_fifo_lease_held(
 
     result = await requeue_stale_inbound_events(db_session, dispatch=lambda *a, **k: None)
     assert result.get("skipped_lease_held", 0) >= 1
+
+
+@pytest.mark.asyncio
+async def test_recovery_skips_when_lease_probe_unknown(db_session, test_user):
+    from src.services.idempotency_service import STALE_THRESHOLD_SECONDS
+    from src.services.whatsapp_inbound_recovery import requeue_stale_inbound_events
+
+    wamid = "wamid.LEASE_UNKNOWN"
+    phone_number_id = "9035"
+    sender = "254744455566"
+    received_at = datetime.now(timezone.utc) - timedelta(
+        seconds=STALE_THRESHOLD_SECONDS + 60
+    )
+    await idempotency_service.accept_inbound_message(
+        db_session,
+        user_id=test_user.id,
+        phone_number_id=phone_number_id,
+        sender_wa_id=sender,
+        wa_message_id=wamid,
+        payload_ref=f"wa:{phone_number_id}:{wamid}",
+        received_at=received_at,
+        inbound_snapshot={
+            "metadata": {"phone_number_id": phone_number_id},
+            "messages": [
+                {
+                    "id": wamid,
+                    "from": sender,
+                    "type": "text",
+                    "text": {"body": "wake"},
+                }
+            ],
+            "contacts": [],
+        },
+    )
+    dispatch_calls = []
+
+    with patch(
+        "src.services.whatsapp_inbound_recovery.probe_fifo_lease",
+        return_value=("unknown", None),
+    ):
+        result = await requeue_stale_inbound_events(
+            db_session,
+            dispatch=lambda *a, **k: dispatch_calls.append(1),
+        )
+    assert result.get("skipped_lease_held", 0) >= 1
+    assert not dispatch_calls

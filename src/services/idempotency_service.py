@@ -12,7 +12,7 @@ same inbound message_id.
 
 import logging
 import uuid
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from enum import Enum
 from typing import Any, Dict, Optional
 
@@ -179,16 +179,28 @@ class IdempotencyService:
         sender = (getattr(row, "sender_wa_id", None) or "").strip()
         if not phone or not sender or getattr(row, "user_id", None) is None:
             return False
-        from .whatsapp_conversation_fifo import conversation_key, get_lease_owner
+        from .whatsapp_conversation_fifo import conversation_key, probe_fifo_lease
 
-        holder = await get_lease_owner(
+        state, holder = await probe_fifo_lease(
             conversation_key(row.user_id, phone, sender)
         )
-        if not holder:
+        if state == "unknown":
+            # Fail closed: do not steal when lease state is ambiguous.
+            return True
+        if state != "held" or not holder:
             return False
         if lease_owner and holder == lease_owner:
             return False
         return True
+
+    @staticmethod
+    def _claim_stale_reference_at(row) -> datetime:
+        ref = row.received_at or row.created_at
+        if ref is None:
+            return datetime.utcnow()
+        if ref.tzinfo is not None:
+            return ref.astimezone(timezone.utc).replace(tzinfo=None)
+        return ref
 
     async def claim_message(
         self,
@@ -264,7 +276,6 @@ class IdempotencyService:
                     )
                     return ClaimResult.ALREADY_IN_PROGRESS
                 row.processing_status = "started"
-                row.created_at = datetime.utcnow()
                 await db.commit()
                 logger.info(
                     "[IDEMPOTENCY] Reclaiming failed message %s for retry",
@@ -274,7 +285,8 @@ class IdempotencyService:
 
             # 'started' → check if stale
             if status == "started":
-                age = datetime.utcnow() - (row.created_at.replace(tzinfo=None) if row.created_at else datetime.utcnow())
+                ref = self._claim_stale_reference_at(row)
+                age = datetime.utcnow() - ref
                 if age > timedelta(seconds=STALE_THRESHOLD_SECONDS):
                     if await self._other_owner_holds_fifo_lease(row, lease_owner):
                         logger.info(
@@ -283,8 +295,7 @@ class IdempotencyService:
                             wa_message_id,
                         )
                         return ClaimResult.ALREADY_IN_PROGRESS
-                    # Stale — previous worker likely crashed; reclaim
-                    row.created_at = datetime.utcnow()
+                    # Stale — previous worker likely crashed; reclaim without resetting clock
                     await db.commit()
                     logger.info(
                         "[IDEMPOTENCY] Reclaiming stale message %s (age=%ss) for retry",
@@ -355,18 +366,21 @@ class IdempotencyService:
         user_id,
         wa_message_id: str,
         reason: str,
-    ) -> None:
-        """Dead-letter an inbound event after bounded recovery attempts."""
+    ) -> bool:
+        """Dead-letter only eligible inbox rows; completed/dead rows are untouched."""
         from ..models import ProcessedWebhookMessage
 
         safe_reason = (reason or "unknown")[:240]
         try:
-            await db.execute(
+            result = await db.execute(
                 update(ProcessedWebhookMessage)
                 .where(
                     and_(
                         ProcessedWebhookMessage.user_id == user_id,
                         ProcessedWebhookMessage.whatsapp_message_id == wa_message_id,
+                        ProcessedWebhookMessage.processing_status.in_(
+                            ("pending", "started", "failed")
+                        ),
                     )
                 )
                 .values(
@@ -377,12 +391,14 @@ class IdempotencyService:
                 )
             )
             await db.commit()
+            return result.rowcount > 0
         except Exception as e:
             logger.warning(
                 "[IDEMPOTENCY] mark_dead failed for %s: %s",
                 wa_message_id,
                 e,
             )
+            return False
 
     async def mark_failed(
         self,

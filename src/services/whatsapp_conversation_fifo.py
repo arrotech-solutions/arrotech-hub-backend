@@ -89,11 +89,12 @@ async def renew_lease(key: str, owner: str, *, ttl_seconds: int) -> bool:
     return await asyncio.to_thread(_renew)
 
 
-async def get_lease_owner(key: str) -> Optional[str]:
-    """Return the owner token if a live FIFO lease exists, else None."""
+async def probe_fifo_lease(key: str) -> tuple[str, Optional[str]]:
+    """Return lease probe state: ``none``, ``held``, or ``unknown`` (+ owner if held)."""
     redis_client = _lease_redis_client()
     if redis_client is None:
-        return None
+        # No lease store available (e.g. local/tests without Redis).
+        return "none", None
     lease_key = _lease_redis_key(key)
 
     def _get():
@@ -105,10 +106,21 @@ async def get_lease_owner(key: str) -> Optional[str]:
         return str(value)
 
     try:
-        return await asyncio.to_thread(_get)
+        owner = await asyncio.to_thread(_get)
     except Exception:
         logger.warning("[FIFO] lease owner read failed for %s", key, exc_info=True)
-        return None
+        return "unknown", None
+    if not owner:
+        return "none", None
+    return "held", owner
+
+
+async def get_lease_owner(key: str) -> Optional[str]:
+    """Return the owner token if a live FIFO lease exists, else None."""
+    state, owner = await probe_fifo_lease(key)
+    if state == "held":
+        return owner
+    return None
 
 
 class FifoLeaseLost(Exception):
@@ -422,7 +434,10 @@ async def conversation_head_sequence(
     conv = _conversation_filter(user_id, phone_number_id, sender_wa_id)
     head = (
         await db.execute(
-            select(func.min(ProcessedWebhookMessage.conversation_sequence)).where(conv)
+            select(func.min(ProcessedWebhookMessage.conversation_sequence)).where(
+                conv,
+                ProcessedWebhookMessage.conversation_sequence.isnot(None),
+            )
         )
     ).scalar_one_or_none()
     if head is None:
