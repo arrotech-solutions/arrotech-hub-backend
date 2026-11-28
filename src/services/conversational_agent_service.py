@@ -2682,19 +2682,23 @@ class ConversationalAgentService:
                 except Exception as e:
                     logger.warning(f"[CONV_AGENT] Harness context injection failed: {e}")
 
-            # Load conversation history from CCM
-            messages = await self._load_conversation_history(
+            # Load conversation history (priority assembler for ordering, else CCM)
+            messages, used_assembler = await self._load_conversation_history(
                 session_key=session_key,
-                system_prompt=system_prompt
+                system_prompt=system_prompt,
+                db=db,
+                user=user,
+                order_type=order_type,
+                current_message=user_message,
             )
 
-            # Add current user message unless trigger already persisted identical turn
-            user_stripped = (user_message or "").strip()
-            if messages and messages[-1].get("role") == "user":
-                if (messages[-1].get("content") or "").strip() != user_stripped:
+            if not used_assembler:
+                user_stripped = (user_message or "").strip()
+                if messages and messages[-1].get("role") == "user":
+                    if (messages[-1].get("content") or "").strip() != user_stripped:
+                        messages.append({"role": "user", "content": user_message})
+                elif user_stripped:
                     messages.append({"role": "user", "content": user_message})
-            elif user_stripped:
-                messages.append({"role": "user", "content": user_message})
 
             # Run the inner tool-calling loop (max 3 iterations)
             actions_taken = []
@@ -5466,35 +5470,104 @@ This business accepts table reservations. A reservation is SEPARATE from orderin
     # ═══════════════════════════════════════════════════════════
 
     async def _load_conversation_history(
-        self, session_key: str, system_prompt: str
-    ) -> List[Dict[str, str]]:
-        """Load conversation history from CCM and format for the LLM."""
-        messages = [{"role": "system", "content": system_prompt}]
+        self,
+        session_key: str,
+        system_prompt: str,
+        *,
+        db: Optional[AsyncSession] = None,
+        user: Optional[User] = None,
+        order_type: str = "general",
+        current_message: str = "",
+    ) -> tuple[List[Dict[str, str]], bool]:
+        """Load conversation history for the LLM; ordering uses priority context assembler."""
+        messages: List[Dict[str, str]] = [{"role": "system", "content": system_prompt}]
 
         if not session_key:
-            return messages
+            return messages, False
 
         try:
+            from ..config import settings
             from .conversation_context_manager import context_manager
 
-            # Try to load session by key
+            assembler_on = bool(getattr(settings, "ORDERING_CONTEXT_ASSEMBLER_ENABLED", True))
+            ordering_turn = order_type not in ("rent_collection", "support") and assembler_on
+
             session = await context_manager.get_session_by_key(session_key)
             if not session:
-                return messages
+                return messages, False
 
-            # Get context messages (includes history)
+            if ordering_turn and db is not None and user is not None:
+                from .commerce_episodic_store import list_episodes
+                from .commerce_runtime.agent_wiring import _state_from_metadata
+                from .commerce_working_memory import load_working_memory
+                from .context_assembler import assemble_ordering_context
+
+                working_memory = await load_working_memory(
+                    db,
+                    tenant_id=user.id,
+                    conversation_id=session_key,
+                )
+                episodes = await list_episodes(
+                    db,
+                    tenant_id=user.id,
+                    conversation_id=session_key,
+                    after_seq=None,
+                    limit=200,
+                )
+                if not episodes and session.messages:
+                    for idx, msg in enumerate(session.messages[-40:]):
+                        role = msg.get("role") or "user"
+                        text = msg.get("content") or ""
+                        if not text.strip():
+                            continue
+                        from .commerce_episodic_store import EpisodicEvent
+
+                        episodes.append(
+                            EpisodicEvent(
+                                tenant_id=user.id,
+                                conversation_id=session_key,
+                                sequence=idx + 1,
+                                event_type="inbound" if role == "user" else "outbound",
+                                text=text,
+                                provider_message_id=f"ccm:{idx}",
+                            )
+                        )
+
+                commerce_state = _state_from_metadata(session.metadata)
+                assembled = assemble_ordering_context(
+                    model_id="gpt-4o-mini",
+                    system_prompt=system_prompt,
+                    current_message=current_message,
+                    working_memory=working_memory,
+                    commerce_state=commerce_state,
+                    recent_episodes=episodes,
+                    summary=session.summary or "",
+                    long_term_prefs=None,
+                    token_budget=None,
+                )
+                tel = assembled.telemetry
+                logger.debug(
+                    "[CONV_AGENT] ordering context assembled budget=%s used=%s omitted_eps=%s",
+                    tel.token_budget,
+                    tel.token_used,
+                    len(tel.omitted_episode_ids),
+                )
+                return assembled.messages, True
+
+            max_tokens = getattr(settings, "ORDERING_CONTEXT_TOKEN_BUDGET", None) or getattr(
+                settings, "CCM_MAX_TOKENS", 2000
+            )
             context_messages = await context_manager.get_context_messages(
-                session, system_prompt=system_prompt, max_tokens=2000
+                session, system_prompt=system_prompt, max_tokens=max_tokens
             )
 
             if context_messages and len(context_messages) > 1:
-                # context_messages already includes system prompt, use as-is
-                return context_messages
+                return context_messages, False
 
         except Exception as e:
-            logger.warning(f"[CONV_AGENT] Failed to load CCM history: {e}")
+            logger.warning(f"[CONV_AGENT] Failed to load conversation history: {e}")
 
-        return messages
+        return messages, False
 
     async def _save_to_ccm(self, session_key: str, role: str, content: str):
         """Save a message to CCM conversation history."""

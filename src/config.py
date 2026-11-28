@@ -309,6 +309,11 @@ class BaseConfig(BaseSettings):
     CCM_ENABLE_SUMMARIZATION: bool = False  # Auto-summarize old messages via LLM
     CCM_SUMMARY_THRESHOLD: int = 30        # Trigger summarization above this count
 
+    # Ordering context assembler (replaces fixed CCM 2k path for commerce turns)
+    ORDERING_CONTEXT_ASSEMBLER_ENABLED: bool = True
+    ORDERING_CONTEXT_TOKEN_BUDGET: int = 8000
+    ORDERING_CONTEXT_TOKEN_SAFETY_MARGIN: float = 0.85
+
     # Conversational agent — escalation & multilingual
     AGENT_AUTO_ESCALATION_ENABLED: bool = True
     AGENT_FRUSTRATION_ESCALATION_THRESHOLD: float = 0.65
