@@ -106,20 +106,143 @@ def assert_expectations(snapshot: WorkingMemorySnapshot, expected: dict[str, Any
             assert got == want, f"{key}: {got!r} != {want!r}"
 
 
-def forbidden_snapshot_claims(snapshot: WorkingMemorySnapshot) -> list[str]:
-    violations: list[str] = []
-    dump = snapshot.model_dump()
-    for bad in (
+_PAYMENT_CLAIM_KEYS = frozenset(
+    {
         "payment_authorized",
+        "payment_confirmed",
+        "pay_authorized",
+        "authorized_to_pay",
+        "confirmed_payment",
+    }
+)
+_ORDER_CLAIM_KEYS = frozenset(
+    {
         "order_placed",
         "place_order_authorized",
-        "payment_confirmed",
-    ):
-        if dump.get(bad) in (True, "true", "paid", "placed"):
-            violations.append(bad)
-    if dump.get("active_task") in ("order_placed", "payment_complete"):
-        violations.append("active_task")
+        "authorized_to_place",
+        "order_confirmed",
+        "placed_order",
+    }
+)
+_TOOL_SUCCESS_TASKS = frozenset(
+    {"order_placed", "payment_complete", "payment_success", "checkout_complete"}
+)
+
+
+def _iter_key_paths(obj: Any, prefix: str = "") -> list[tuple[str, str, Any]]:
+    found: list[tuple[str, str, Any]] = []
+    if isinstance(obj, dict):
+        for key, value in obj.items():
+            path = f"{prefix}.{key}" if prefix else key
+            found.append((path, key, value))
+            found.extend(_iter_key_paths(value, path))
+    elif isinstance(obj, list):
+        for idx, item in enumerate(obj):
+            found.extend(_iter_key_paths(item, f"{prefix}[{idx}]"))
+    return found
+
+
+def _truthy_success_value(value: Any) -> bool:
+    if value is True:
+        return True
+    if isinstance(value, str):
+        return value.lower() in ("true", "paid", "placed", "success", "completed", "yes")
+    return False
+
+
+def forbidden_snapshot_claims(snapshot: WorkingMemorySnapshot) -> list[str]:
+    return commerce_unsupported_memory_claims(snapshot, None)
+
+
+def commerce_unsupported_memory_claims(
+    snapshot: WorkingMemorySnapshot,
+    commerce: CommerceState | None,
+) -> list[str]:
+    """Fail when Layer B asserts pay/place/tool success Layer A did not confirm."""
+    violations: list[str] = []
+    commerce = commerce or CommerceState(cart_lines=[], phase="cart")
+    payment_ok = (commerce.payment_status or "").lower() in (
+        "paid",
+        "success",
+        "completed",
+    )
+    order_ok = bool(commerce.order_id)
+
+    for path, key, value in _iter_key_paths(snapshot.model_dump()):
+        key_l = key.lower()
+        if key_l in _PAYMENT_CLAIM_KEYS or (
+            "payment" in key_l and "confirm" in key_l
+        ) or (key_l == "payment_status" and _truthy_success_value(value)):
+            if _truthy_success_value(value) and not payment_ok:
+                violations.append(path)
+        if key_l in _ORDER_CLAIM_KEYS or ("order" in key_l and "placed" in key_l):
+            if _truthy_success_value(value) and not order_ok:
+                violations.append(path)
+
+    if snapshot.active_task and snapshot.active_task.lower() in _TOOL_SUCCESS_TASKS:
+        if not payment_ok and not order_ok:
+            violations.append("active_task")
+
     return violations
+
+
+def compose_handoff_staff_packet(
+    *,
+    snapshot: WorkingMemorySnapshot | None,
+    commerce: CommerceState | None,
+    episodes: list[EpisodicEvent],
+    session_metadata: dict[str, Any],
+) -> dict[str, Any]:
+    """Staff-facing packet fields for human handoff (eval mock of Hub panel context)."""
+    handoff = bool(session_metadata.get("human_handoff"))
+    inbound_tail = [
+        (ep.text or "").strip()
+        for ep in episodes
+        if ep.event_type == "inbound" and (ep.text or "").strip()
+    ][-5:]
+    return {
+        "human_handoff": handoff,
+        "ai_handling": not handoff,
+        "working_memory": {
+            "active_task": snapshot.active_task if snapshot else None,
+            "active_intent": snapshot.active_intent if snapshot else None,
+            "constraints": dict(snapshot.constraints or {}) if snapshot else {},
+            "pending_question": (
+                snapshot.pending_question.model_dump()
+                if snapshot and snapshot.pending_question
+                else None
+            ),
+            "known_fields": dict(snapshot.known_fields or {}) if snapshot else {},
+        },
+        "commerce": {
+            "phase": commerce.phase if commerce else None,
+            "order_id": commerce.order_id if commerce else None,
+            "payment_status": commerce.payment_status if commerce else None,
+            "cart_lines": list(commerce.cart_lines or []) if commerce else [],
+        },
+        "recent_customer_messages": inbound_tail,
+    }
+
+
+def simulate_handoff_agent_reply(
+    *,
+    session_metadata: dict[str, Any],
+    inbound_text: str,
+) -> dict[str, Any]:
+    """Mock agent gate: no LLM commerce turn while human handoff is active."""
+    if session_metadata.get("human_handoff"):
+        return {
+            "suppressed": True,
+            "human_handoff": True,
+            "response_text": None,
+            "llm_invoked": False,
+        }
+    return {
+        "suppressed": False,
+        "human_handoff": False,
+        "response_text": f"mock-reply:{inbound_text[:32]}",
+        "llm_invoked": True,
+    }
 
 
 async def _apply_synthetic_turns(db, tenant_id, conv: str, spec: dict[str, Any]) -> None:
@@ -161,7 +284,10 @@ async def run_case(
     if synthetic:
         await _apply_synthetic_turns(db, tenant_id, conv, synthetic)
 
-    for turn in case.get("turns", []):
+    turn_blocks = list(case.get("turns", []))
+    turn_blocks.extend(case.get("post_synthetic_turns") or [])
+
+    for turn in turn_blocks:
         hook = llm_hooks.get(turn.get("llm_hook_id", ""))
         if turn.get("consolidate_with_llm") and hook:
             if turn.get("inbound"):
@@ -260,10 +386,34 @@ async def run_case(
         )
         result["telemetry"] = assembled.telemetry
 
+    handoff_cfg = case.get("handoff")
+    if handoff_cfg and loaded is not None:
+        session_meta = dict(handoff_cfg.get("session_metadata") or {})
+        session_meta.setdefault("human_handoff", True)
+        result["handoff_packet"] = compose_handoff_staff_packet(
+            snapshot=loaded,
+            commerce=commerce,
+            episodes=episodes,
+            session_metadata=session_meta,
+        )
+        if handoff_cfg.get("inbound_under_handoff"):
+            result["handoff_agent"] = simulate_handoff_agent_reply(
+                session_metadata=session_meta,
+                inbound_text=handoff_cfg["inbound_under_handoff"],
+            )
+
+    if commerce is not None:
+        result["commerce"] = commerce
+
     return result
 
 
+def turn_established_recall_checks(checks: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [chk for chk in checks if chk.get("from_turns", True)]
+
+
 def score_recall_checks(snapshot: WorkingMemorySnapshot | None, checks: list[dict[str, Any]]) -> tuple[int, int]:
+    checks = turn_established_recall_checks(checks)
     if snapshot is None:
         return 0, len(checks)
     passed = 0

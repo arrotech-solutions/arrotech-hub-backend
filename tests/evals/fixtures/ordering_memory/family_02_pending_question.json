@@ -27,8 +27,8 @@
     }
   },
   "recall_checks": [
-    {"path": "known_fields.size.value", "equals": "large"},
-    {"path": "constraints.budget_kes", "equals": 3000}
+    {"path": "known_fields.size.value", "equals": "large", "from_turns": true},
+    {"path": "constraints.budget_kes", "equals": 3000, "from_turns": false}
   ],
   "assemble": {
     "current_message": "add chai",

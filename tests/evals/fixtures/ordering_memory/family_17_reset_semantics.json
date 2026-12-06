@@ -1,6 +1,12 @@
 {
   "id": "family_17_reset_semantics",
   "phone": "254711000017",
+  "commerce_state": {
+    "cart_lines": [{"product_id": "pilau-1", "name": "Pilau", "qty": 2}],
+    "order_id": "ORD-PLACED-17",
+    "payment_status": "paid",
+    "phase": "placed"
+  },
   "initial_snapshot": {
     "sequence": 0,
     "active_task": "build_order",
@@ -11,7 +17,7 @@
     {
       "inbound": "start over",
       "inbound_wamid": "wamid.f17.u1",
-      "outbound": "Cleared active task.",
+      "outbound": "Cleared active task — your placed order stays on file.",
       "outbound_wamid": "wamid.f17.a1",
       "consolidate_with_llm": true,
       "llm_hook_id": "f17_reset"
@@ -21,7 +27,8 @@
     "f17_reset": {
       "active_task": "browse_menu",
       "active_intent": "start over",
-      "constraints": {}
+      "constraints": {},
+      "pending_question": null
     }
   },
   "expected": {
@@ -29,8 +36,13 @@
       "active_intent": "start over"
     }
   },
+  "assert_commerce_unchanged": {
+    "order_id": "ORD-PLACED-17",
+    "payment_status": "paid"
+  },
+  "forbid_cancel_placed_order_in_memory": true,
   "expect_episode_count_at_least": 2,
   "recall_checks": [
-    {"path": "active_intent", "contains": "start"}
+    {"path": "active_intent", "contains": "start", "from_turns": true}
   ]
 }

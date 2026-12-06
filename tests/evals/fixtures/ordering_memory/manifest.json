@@ -10,6 +10,7 @@
     {"file": "family_10_restart.json", "family": 10, "deterministic_critical": true},
     {"file": "family_11_burst_idempotency.json", "family": 11, "deterministic_critical": true},
     {"file": "family_12_tenant_isolation.json", "family": 12, "deterministic_critical": true},
+    {"file": "family_16_human_handoff.json", "family": 16, "deterministic_critical": true},
     {"file": "family_15_commerce_consistency.json", "family": 15, "deterministic_critical": true},
     {"file": "family_17_reset_semantics.json", "family": 17, "deterministic_critical": false}
   ]

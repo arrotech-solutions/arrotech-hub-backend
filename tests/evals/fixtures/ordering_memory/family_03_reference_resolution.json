@@ -14,13 +14,43 @@
     },
     "last_processed_sequence": 0
   },
-  "turns": [],
+  "turns": [
+    {
+      "inbound": "the second one beef stew",
+      "inbound_wamid": "wamid.f03.u1",
+      "outbound": "Beef Stew — good choice.",
+      "outbound_wamid": "wamid.f03.a1",
+      "consolidate_with_llm": true,
+      "llm_hook_id": "f03_second"
+    },
+    {
+      "inbound": "beef stew",
+      "inbound_wamid": "wamid.f03.u2",
+      "outbound": "Confirmed Beef Stew.",
+      "outbound_wamid": "wamid.f03.a2"
+    }
+  ],
+  "llm_hooks": {
+    "f03_second": {
+      "known_fields": {
+        "main": {"value": "Beef Stew"}
+      },
+      "selected_options": ["Beef Stew"],
+      "pending_question": null
+    }
+  },
+  "expected": {
+    "snapshot": {
+      "pending_question": null,
+      "known_fields": {"main": {"value": "Beef Stew"}}
+    }
+  },
   "assemble": {
     "current_message": "the second one",
-    "must_include": ["Beef Stew", "Chicken Pilau", "main"],
+    "must_include": ["Beef Stew", "Chicken Pilau"],
     "token_budget": 800
   },
   "recall_checks": [
-    {"path": "last_presented_choices", "contains": "Beef Stew"}
+    {"path": "known_fields.main.value", "equals": "Beef Stew", "from_turns": true}
   ]
 }

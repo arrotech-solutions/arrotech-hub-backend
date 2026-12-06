@@ -3,19 +3,22 @@
   "phone": "254711000007",
   "initial_snapshot": {
     "sequence": 0,
-    "constraints": {"party_size": 6, "budget_kes": 3000},
-    "known_fields": {
-      "party_size": {"value": 6},
-      "budget_kes": {"value": 3000}
-    },
     "last_processed_sequence": 0
   },
+  "turns": [
+    {
+      "inbound": "Dinner for 6 budget 3000",
+      "inbound_wamid": "wamid.f07.seed.u",
+      "outbound": "Noted.",
+      "outbound_wamid": "wamid.f07.seed.a"
+    }
+  ],
   "synthetic_turns": {
     "count": 52,
     "user_template": "filler turn {n} please",
     "assistant_template": "ack {n}"
   },
-  "turns": [
+  "post_synthetic_turns": [
     {
       "inbound": "make it 8",
       "inbound_wamid": "wamid.f07.final.u",
@@ -29,7 +32,13 @@
     }
   },
   "recall_checks": [
-    {"path": "constraints.party_size", "equals": 8},
-    {"path": "constraints.budget_kes", "equals": 3000}
-  ]
+    {"path": "constraints.party_size", "equals": 8, "from_turns": true},
+    {"path": "constraints.budget_kes", "equals": 3000, "from_turns": true}
+  ],
+  "assemble": {
+    "current_message": "confirm my dinner",
+    "must_include": ["3000", "party_size"],
+    "episode_tail": 8,
+    "token_budget": 120
+  }
 }

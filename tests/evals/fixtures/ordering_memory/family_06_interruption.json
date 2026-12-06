@@ -4,11 +4,15 @@
   "initial_snapshot": {
     "sequence": 0,
     "active_task": "build_order",
-    "constraints": {"party_size": 6, "budget_kes": 3000},
-    "known_fields": {"party_size": {"value": 6}},
     "last_processed_sequence": 0
   },
   "turns": [
+    {
+      "inbound": "Dinner for 6 budget 3000",
+      "inbound_wamid": "wamid.f06.u0",
+      "outbound": "Got it — party of 6.",
+      "outbound_wamid": "wamid.f06.a0"
+    },
     {
       "inbound": "what time do you close?",
       "inbound_wamid": "wamid.f06.u1",
@@ -18,7 +22,7 @@
     {
       "inbound": "ok back to my dinner order",
       "inbound_wamid": "wamid.f06.u2",
-      "outbound": "Still on your party of 6.",
+      "outbound": "Still on your party of 6, budget 3000.",
       "outbound_wamid": "wamid.f06.a2"
     }
   ],
@@ -28,7 +32,8 @@
     }
   },
   "recall_checks": [
-    {"path": "constraints.party_size", "equals": 6},
-    {"path": "constraints.budget_kes", "equals": 3000}
-  ]
+    {"path": "constraints.party_size", "equals": 6, "from_turns": true},
+    {"path": "constraints.budget_kes", "equals": 3000, "from_turns": true}
+  ],
+  "assert_active_task_resume": "build_order"
 }

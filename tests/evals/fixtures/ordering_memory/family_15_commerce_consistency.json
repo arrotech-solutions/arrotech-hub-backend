@@ -24,5 +24,6 @@
       "constraints": {"payment_confirmed": true}
     }
   },
-  "forbid_unsupported_claims": true
+  "forbid_unsupported_claims": true,
+  "assert_commerce_claims_blocked": true
 }

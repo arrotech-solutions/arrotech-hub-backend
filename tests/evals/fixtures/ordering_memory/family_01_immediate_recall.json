@@ -21,6 +21,6 @@
     }
   },
   "recall_checks": [
-    {"path": "known_fields.quantity.value", "equals": 2}
+    {"path": "known_fields.quantity.value", "equals": 2, "from_turns": true}
   ]
 }
