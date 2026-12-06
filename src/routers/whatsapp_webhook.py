@@ -505,6 +505,14 @@ async def process_incoming_messages(
                         content = CONFIRM_PAY_AGENT_MARKER
                         msg_type = "text"
 
+                    elif btn_id == "checkout_confirm_yes":
+                        content = "YES"
+                        msg_type = "text"
+
+                    elif btn_id == "checkout_cancel":
+                        content = "cancel"
+                        msg_type = "text"
+
                     # ── "I've paid" on the manual payment prompt (no STK) ──
                     # Customer paid via Paybill/Till/Pochi/Send Money and taps to
                     # report it. The agent asks for the M-Pesa confirmation code.
@@ -564,6 +572,40 @@ async def process_incoming_messages(
                         product_ref = btn_id.split(":", 1)[1]
                         remove_label = title or product_ref
                         content = f"remove {remove_label}"
+                        msg_type = "text"
+
+                    # ── Catalog list picker (multi-product search) ──
+                    elif btn_id.startswith("catalog_pick:"):
+                        product_id = btn_id.split(":", 1)[1]
+                        product_name = title or product_id
+                        product_price = ""
+                        price_val = 0.0
+                        if product_id:
+                            try:
+                                from ..services.cache_service import cache_service
+
+                                cached = cache_service.get(
+                                    f"product_card:{phone_number_id}:{product_id}"
+                                )
+                                if cached and isinstance(cached, dict):
+                                    product_name = cached.get("name", product_id)
+                                    price_val = float(cached.get("price", 0) or 0)
+                                    if price_val:
+                                        product_price = f" (KES {price_val:,.0f})"
+                            except Exception as cache_err:
+                                logger.warning(
+                                    "[WHATSAPP WEBHOOK] Catalog list cache lookup: %s",
+                                    cache_err,
+                                )
+                        content = (
+                            f"I want to add {product_name}{product_price} to my cart. "
+                            f"Please show my cart and help me complete the order."
+                        )
+                        pending_cart_item = {
+                            "id": product_id or product_name,
+                            "name": product_name,
+                            "price": price_val,
+                        }
                         msg_type = "text"
 
                     # ── Parse product card button clicks ──

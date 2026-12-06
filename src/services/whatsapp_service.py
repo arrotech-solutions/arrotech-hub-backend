@@ -333,7 +333,11 @@ class WhatsAppService:
         product_id: str,
         config: Optional[Dict[str, Any]] = None,
         primary_action_title: str = "Add to Cart",
-        primary_action_id_prefix: str = "cart"
+        primary_action_id_prefix: str = "cart",
+        *,
+        body_text: Optional[str] = None,
+        header_text: Optional[str] = None,
+        footer_text: str = "",
     ) -> Dict[str, Any]:
         """Send a product card with interactive buttons."""
         try:
@@ -358,55 +362,61 @@ class WhatsAppService:
                 "Content-Type": "application/json"
             }
             
-            body_text = f"*{name}*\nPrice: KES {price}\n\n{description}"
-            # Meta body text limit is 1024 characters
-            if len(body_text) > 1024:
-                body_text = body_text[:1021] + "..."
-                
-            safe_name = str(name).replace(":", "-")[:100]
-            stateless_id = f"{safe_name}:{price}"
-            
-            # Ensure button title does not exceed WhatsApp's 20-character limit
-            safe_title = primary_action_title[:20]
+            from .whatsapp_ordering_helpers import sanitize_product_button_id
+
+            card_body = body_text
+            if not card_body:
+                card_body = f"*{name}*\nPrice: KES {price}\n\n{description}"
+            if len(card_body) > 1024:
+                card_body = card_body[:1021] + "..."
+
+            pid = sanitize_product_button_id(str(product_id or name))
+            safe_title = (primary_action_title or "Add to cart")[:20]
+            details_title = "Details" if len("View Details") > 20 else "View Details"
+            details_title = details_title[:20]
+
+            interactive: Dict[str, Any] = {
+                "type": "button",
+                "body": {"text": card_body},
+                "action": {
+                    "buttons": [
+                        {
+                            "type": "reply",
+                            "reply": {
+                                "id": f"{primary_action_id_prefix}:{pid}"[:256],
+                                "title": safe_title,
+                            },
+                        },
+                        {
+                            "type": "reply",
+                            "reply": {
+                                "id": f"details:{pid}"[:256],
+                                "title": details_title,
+                            },
+                        },
+                    ]
+                },
+            }
+            if footer_text:
+                interactive["footer"] = {"text": str(footer_text)[:60]}
+            if image_url:
+                interactive["header"] = {
+                    "type": "image",
+                    "image": {"link": image_url},
+                }
+            elif header_text:
+                interactive["header"] = {
+                    "type": "text",
+                    "text": str(header_text)[:60],
+                }
 
             payload = {
                 "messaging_product": "whatsapp",
                 "recipient_type": "individual",
                 "to": formatted_number,
                 "type": "interactive",
-                "interactive": {
-                    "type": "button",
-                    "body": {
-                        "text": body_text
-                    },
-                    "action": {
-                        "buttons": [
-                            {
-                                "type": "reply",
-                                "reply": {
-                                    "id": f"{primary_action_id_prefix}:{stateless_id}",
-                                    "title": safe_title
-                                }
-                            },
-                            {
-                                "type": "reply",
-                                "reply": {
-                                    "id": f"details:{stateless_id}",
-                                    "title": "View Details"
-                                }
-                            }
-                        ]
-                    }
-                }
+                "interactive": interactive,
             }
-
-            if image_url:
-                payload["interactive"]["header"] = {
-                    "type": "image",
-                    "image": {
-                        "link": image_url
-                    }
-                }
             
             async with aiohttp.ClientSession() as session:
                 async with session.post(url, json=payload, headers=headers) as response:
@@ -474,16 +484,15 @@ class WhatsAppService:
 
             status_display = status.replace("_", " ").title()
 
-            body_text = (
-                f"{status_icon} *Order {order_id}*\n"
-                f"Status: *{status_display}*\n"
-                f"📅 {date}\n"
-                f"💰 Total: *{total}*\n"
-                f"📝 {items}"
+            from .whatsapp_ordering_presentation import format_order_card_body
+
+            body_text = format_order_card_body(
+                order_id=order_id,
+                status=status,
+                date=date,
+                total=total,
+                items=items,
             )
-            # Meta body text limit is 1024 characters
-            if len(body_text) > 1024:
-                body_text = body_text[:1021] + "..."
 
             # Build contextual buttons (max 3 per WhatsApp interactive message)
             buttons = []
@@ -1169,6 +1178,9 @@ class WhatsAppService:
         body_text: str,
         buttons: List[Dict[str, str]],
         config: Optional[Dict[str, Any]] = None,
+        *,
+        header_text: str = "",
+        footer_text: str = "",
     ) -> Dict[str, Any]:
         """
         Send WhatsApp interactive reply buttons.
@@ -1224,15 +1236,24 @@ class WhatsAppService:
                 "Authorization": f"Bearer {access_token}",
                 "Content-Type": "application/json",
             }
+            interactive_btn: Dict[str, Any] = {
+                "type": "button",
+                "body": {"text": body_text[:1024]},
+                "action": {"buttons": wa_buttons},
+            }
+            if header_text:
+                interactive_btn["header"] = {
+                    "type": "text",
+                    "text": str(header_text)[:60],
+                }
+            if footer_text:
+                interactive_btn["footer"] = {"text": str(footer_text)[:60]}
+
             payload = {
                 "messaging_product": "whatsapp",
                 "to": formatted_number,
                 "type": "interactive",
-                "interactive": {
-                    "type": "button",
-                    "body": {"text": body_text[:1024]},
-                    "action": {"buttons": wa_buttons},
-                },
+                "interactive": interactive_btn,
             }
 
             async with aiohttp.ClientSession() as session:

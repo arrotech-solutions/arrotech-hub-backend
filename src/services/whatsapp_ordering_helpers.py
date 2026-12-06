@@ -812,54 +812,19 @@ def format_checkout_confirmation(
     lang: str = "en",
     table_number: str = "",
 ) -> str:
-    """Deterministic order summary asking the customer to reply YES to confirm."""
-    total = 0.0
-    lines = []
-    for i, item in enumerate(cart, 1):
-        qty = float(item.get("quantity", 1))
-        price = float(item.get("unit_price", 0) or item.get("price", 0))
-        name = item.get("name", "Item")
-        line_total = qty * price
-        total += line_total
-        lines.append(f"{i}. {name} × {qty:g} — {currency} {line_total:,.0f}")
-    items_block = "\n".join(lines)
+    """Deterministic order summary with checkout action marker for follow-up buttons."""
+    from .whatsapp_ordering_presentation import format_checkout_confirmation as _fmt
 
-    method_label = (delivery_method or "pickup").replace("_", " ").title()
-    if delivery_method == "delivery":
-        method_icon = "🚚"
-    elif delivery_method == "dine_in":
-        method_icon = "🍽️"
-    else:
-        method_icon = "🏬"
-
-    if lang == "sw":
-        body = (
-            f"🧾 *Muhtasari wa oda yako:*\n{items_block}\n\n"
-            f"*Jumla:* {currency} {total:,.0f}\n\n"
-            f"👤 Jina: {customer_name}\n"
-            f"📞 Simu: {customer_phone}\n"
-            f"{method_icon} {method_label}\n"
-        )
-        if delivery_method == "delivery" and delivery_address:
-            body += f"📍 Anwani: {delivery_address}\n"
-        if delivery_method == "dine_in" and table_number:
-            body += f"🪑 Meza: {table_number}\n"
-        body += "\nJibu *NDIO* kuthibitisha na kuweka oda, au *Cancel* kubadilisha."
-        return body
-
-    body = (
-        f"🧾 *Your order summary:*\n{items_block}\n\n"
-        f"*Total:* {currency} {total:,.0f}\n\n"
-        f"👤 Name: {customer_name}\n"
-        f"📞 Phone: {customer_phone}\n"
-        f"{method_icon} {method_label}\n"
+    return _fmt(
+        cart=cart,
+        currency=currency,
+        customer_name=customer_name,
+        customer_phone=customer_phone,
+        delivery_method=delivery_method,
+        delivery_address=delivery_address,
+        lang=lang,
+        table_number=table_number,
     )
-    if delivery_method == "delivery" and delivery_address:
-        body += f"📍 Address: {delivery_address}\n"
-    if delivery_method == "dine_in" and table_number:
-        body += f"🪑 Table: {table_number}\n"
-    body += "\nReply *YES* to confirm and place your order, or *Cancel* to make changes."
-    return body
 
 
 def normalize_search_query(query: str) -> str:
@@ -942,41 +907,9 @@ def parse_product_button_id(btn_id: str) -> Tuple[Optional[str], Optional[str]]:
 
 
 def format_cart_summary(cart: List[Dict[str, Any]], currency: str = "KES", catalog_word: str = "catalog") -> str:
-    if not cart:
-        return f"Your cart is empty. 🛒\nTap *Browse {catalog_word}* to add items, or tell me what you'd like."
-    lines = [f"🛒 *Your cart* ({len(cart)} item(s)):"]
-    total = 0.0
-    for i, item in enumerate(cart, 1):
-        raw_qty = item.get("quantity", 1)
-        try:
-            if isinstance(raw_qty, str):
-                import re
-                cleaned = re.sub(r'[^\d.]', '', raw_qty)
-                qty = float(cleaned) if cleaned else 1.0
-            else:
-                qty = float(raw_qty)
-        except (ValueError, TypeError):
-            qty = 1.0
+    from .whatsapp_ordering_presentation import format_cart_summary as _fmt
 
-        raw_price = item.get("unit_price", 0) or item.get("price", 0)
-        try:
-            if isinstance(raw_price, str):
-                import re
-                cleaned = re.sub(r'[^\d.]', '', raw_price)
-                price = float(cleaned) if cleaned else 0.0
-            else:
-                price = float(raw_price)
-        except (ValueError, TypeError):
-            price = 0.0
-        name = item.get("name", "Item")
-        line_total = qty * price
-        total += line_total
-        lines.append(f"{i}. {name} × {qty:g} — {currency} {line_total:,.0f}")
-    lines.append(f"\n*Total:* {currency} {total:,.0f}")
-    lines.append(f"\n_{CART_BUTTONS_TEXT_MARKER} to checkout, add more, or clear your cart._")
-    if len(cart) > 0:
-        lines.append("_To remove one item, tap *Remove item* and pick from the list._")
-    return "\n".join(lines)
+    return _fmt(cart, currency=currency, catalog_word=catalog_word)
 
 
 def build_cart_remove_list_rows(
@@ -1126,7 +1059,7 @@ def cart_quantity_updated_message(item_name: str, quantity: float) -> str:
     return f"✅ Updated *{item_name}* to ×{qty_label} in your cart."
 
 
-CART_BUTTONS_TEXT_MARKER = "Use the buttons below"
+CART_BUTTONS_TEXT_MARKER = "Tap an option below"
 
 
 # ── Agent storage (Google Sheets / Airtable) ───────────────────────────────
@@ -1174,7 +1107,31 @@ def normalize_agent_storage_settings(config: Dict[str, Any]) -> Dict[str, Any]:
 
 def message_requests_cart_buttons(message: str) -> bool:
     """True when agent cart summary expects follow-up interactive buttons."""
+    from .whatsapp_ordering_presentation import message_requests_cart_buttons as _req
+
+    if _req(message):
+        return True
     return bool(message and CART_BUTTONS_TEXT_MARKER in message)
+
+
+def message_requests_checkout_buttons(message: str) -> bool:
+    from .whatsapp_ordering_presentation import message_requests_checkout_buttons as _req
+
+    return _req(message)
+
+
+def checkout_confirmation_buttons(lang: str = "en") -> List[Dict[str, str]]:
+    if lang == "sw":
+        return [
+            {"id": "checkout_confirm_yes", "title": "Thibitisha oda"},
+            {"id": "menu:cart", "title": "Badilisha oda"},
+            {"id": "checkout_cancel", "title": "Ghairi"},
+        ]
+    return [
+        {"id": "checkout_confirm_yes", "title": "Confirm order"},
+        {"id": "menu:cart", "title": "Edit cart"},
+        {"id": "checkout_cancel", "title": "Cancel"},
+    ]
 
 
 # ── Agent / human handoff reply buttons (WhatsApp max 3, title max 20 chars) ──

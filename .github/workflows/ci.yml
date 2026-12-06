@@ -109,7 +109,7 @@ jobs:
           fi
           printf '%s\n' "$files"
           run=false
-          if printf '%s\n' "$files" | grep -Eq '^(src/services/(commerce_|conversational_agent_service\.py|order_stk_payment_service\.py|order_tracking_service\.py|catalog_search_service\.py|whatsapp_ordering_helpers\.py)|src/services/commerce_runtime/|src/routers/(commerce_|mpesa_agent_router\.py)|tests/(test_commerce_rails_journeys\.py|commerce_rails_journey_harness\.py)|pytest\.ini|\.github/workflows/ci\.yml)'; then
+          if printf '%s\n' "$files" | grep -Eq '^(src/services/(commerce_|conversational_agent_service\.py|order_stk_payment_service\.py|order_tracking_service\.py|catalog_search_service\.py|whatsapp_ordering_helpers\.py|whatsapp_ordering_presentation\.py|whatsapp_service\.py)|src/services/commerce_runtime/|src/routers/(commerce_|whatsapp_webhook\.py|mpesa_agent_router\.py)|tests/(test_commerce_rails_journeys\.py|commerce_rails_journey_harness\.py|test_whatsapp_ordering_presentation\.py|test_whatsapp_ordering_helpers\.py)|pytest\.ini|\.github/workflows/ci\.yml)'; then
             run=true
           fi
           echo "run=$run" >> "$GITHUB_OUTPUT"
@@ -126,6 +126,50 @@ jobs:
       - name: Mocked-LLM commerce rails journeys
         if: steps.gate.outputs.run == 'true'
         run: pytest tests/test_commerce_rails_journeys.py -m commerce_rails_gate -q --no-cov
+
+  # Offline golden ordering memory (V2 §4.6). Gates B1–B4 when memory paths change.
+  ordering-memory-gate:
+    name: Ordering memory golden gate
+    if: github.event_name == 'pull_request' || github.event_name == 'push'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Detect ordering memory changes
+        id: gate
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            git fetch origin "${{ github.base_ref }}" --depth=1
+            files=$(git diff --name-only "origin/${{ github.base_ref }}...HEAD" || true)
+          else
+            files=$(git diff --name-only HEAD^ HEAD || true)
+          fi
+          printf '%s\n' "$files"
+          run=false
+          if printf '%s\n' "$files" | grep -Eq '^(src/services/(commerce_working_memory|commerce_episodic_store|context_assembler|memory_summarizer|conversation_context_manager|whatsapp_ordering_presentation)\.py|src/services/conversational_agent_service\.py|tests/(evals/|ordering_memory_eval_harness\.py|test_commerce_working_memory\.py|test_commerce_episodic_store\.py|test_context_assembler\.py|test_memory_summarizer\.py|test_memory_turn_lifecycle\.py|test_whatsapp_ordering_presentation\.py)|alembic/versions/.*commerce_(working|episodic)|pytest\.ini|\.github/workflows/ci\.yml)'; then
+            run=true
+          fi
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-python@v5
+        if: steps.gate.outputs.run == 'true'
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        if: steps.gate.outputs.run == 'true'
+        run: pip install -r requirements.txt
+
+      - name: Ordering memory unit + golden evals
+        if: steps.gate.outputs.run == 'true'
+        run: |
+          pytest tests/test_commerce_working_memory.py tests/test_commerce_episodic_store.py \
+            tests/test_context_assembler.py tests/test_memory_summarizer.py \
+            tests/test_memory_turn_lifecycle.py -q --no-cov
+          pytest tests/evals/test_ordering_memory_golden.py -m ordering_memory_gate -q --no-cov
 
   # ===========================================================================
   # Stage 2.5: Change Impact Analysis (PR only)

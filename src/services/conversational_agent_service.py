@@ -8937,12 +8937,84 @@ This business accepts table reservations. A reservation is SEPARATE from orderin
 
             import asyncio
 
+            from .whatsapp_ordering_presentation import (
+                CATALOG_CARD_MAX_PRODUCTS,
+                CATALOG_LIST_MIN_PRODUCTS,
+                build_catalog_list_sections,
+                catalog_list_intro,
+                format_product_card_body,
+            )
+
             sent = 0
             failed = 0
             sent_image_urls = []
 
+            list_candidates = products[:10]
+            if len(list_candidates) >= CATALOG_LIST_MIN_PRODUCTS:
+                for idx, product in enumerate(list_candidates):
+                    base_id = str(product.get("id", "")).strip()
+                    safe_id = f"{base_id}_{idx}" if base_id else f"item_{idx}"
+                    from .whatsapp_ordering_helpers import sanitize_product_button_id
+
+                    unique_id = sanitize_product_button_id(safe_id)
+                    product["id"] = unique_id
+                    try:
+                        cache_service.set(
+                            f"product_card:{phone_number_id}:{unique_id}",
+                            {
+                                "name": product.get("name", "Product"),
+                                "price": product.get("price", 0),
+                                "description": (product.get("description", ""))[:200],
+                                "image_url": product.get("image_url", ""),
+                                "currency": currency,
+                            },
+                            expire_seconds=86400,
+                        )
+                    except Exception as cache_err:
+                        logger.warning(
+                            "[CONV_AGENT] Failed to cache catalog list row: %s", cache_err
+                        )
+
+                sections = build_catalog_list_sections(
+                    list_candidates, currency, order_type=order_type
+                )
+                intro = catalog_list_intro(order_type, len(list_candidates), currency)
+                list_result = await whatsapp.send_list_message(
+                    to_number=recipient,
+                    body_text=intro,
+                    button_label="View items",
+                    sections=sections,
+                    config=wa_config,
+                    footer_text="Prices incl. where applicable",
+                )
+                if list_result.get("success"):
+                    await self._persist_agent_whatsapp_outbound(
+                        db,
+                        user,
+                        recipient,
+                        f"[Catalog list: {len(list_candidates)} items]",
+                        message_type="interactive",
+                    )
+                    names = [p.get("name", "Product") for p in list_candidates[:5]]
+                    return {
+                        "success": True,
+                        "result": (
+                            f"Sent catalog list ({len(list_candidates)} items) to the customer"
+                        ),
+                        "cards": products,
+                        "cards_sent": 1,
+                        "cards_failed": 0,
+                        "sent_image_urls": [],
+                        "catalog_list": True,
+                        "list_preview": names,
+                    }
+                logger.warning(
+                    "[CONV_AGENT] Catalog list send failed, falling back to cards: %s",
+                    list_result.get("error"),
+                )
+
             # Pre-cache all product details for button click resolution
-            card_products = products[:5]  # Cap at 5 cards for speed + UX
+            card_products = products[:CATALOG_CARD_MAX_PRODUCTS]
             for idx, product in enumerate(card_products):
                 base_id = str(product.get("id", "")).strip()
                 # Append idx to guarantee uniqueness even if LLM hallucinates duplicate IDs
@@ -8967,7 +9039,7 @@ This business accepts table reservations. A reservation is SEPARATE from orderin
                     logger.warning(f"[CONV_AGENT] Failed to cache product card: {cache_err}")
 
             # Configure button actions based on order_type
-            primary_title = "Add to Cart"
+            primary_title = "Add to cart"
             primary_prefix = "cart"
             if order_type == "real_estate":
                 primary_title = "Inquire"
@@ -8978,11 +9050,18 @@ This business accepts table reservations. A reservation is SEPARATE from orderin
                 name = product.get("name", "Product")
                 price = product.get("price", 0)
                 description = product.get("description", "")
-                
+
                 from .whatsapp_ordering_helpers import sanitize_image_url_for_whatsapp
                 image_url = sanitize_image_url_for_whatsapp(product.get("image_url", ""))
-                
+
                 product_id = product.get("id", str(idx + 1))
+                header_text, card_body = format_product_card_body(
+                    name=name,
+                    price=float(price or 0),
+                    description=description,
+                    currency=currency,
+                    order_type=order_type,
+                )
 
                 try:
                     card_result = await whatsapp.send_product_card(
@@ -8995,6 +9074,9 @@ This business accepts table reservations. A reservation is SEPARATE from orderin
                         config=wa_config,
                         primary_action_title=primary_title,
                         primary_action_id_prefix=primary_prefix,
+                        body_text=card_body,
+                        header_text=header_text if not image_url else None,
+                        footer_text="Tap to continue",
                     )
                     if card_result.get("success"):
                         logger.info(f"[CONV_AGENT] ✅ Sent product card: {name} → {recipient}")

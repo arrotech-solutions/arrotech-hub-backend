@@ -3837,6 +3837,34 @@ class ToolExecutor:
                             f"(to_number={to_number!r})"
                         )
 
+                from .whatsapp_ordering_helpers import (
+                    checkout_confirmation_buttons,
+                    message_requests_checkout_buttons,
+                )
+
+                if (
+                    text_result
+                    and text_result.get("success")
+                    and message_requests_checkout_buttons(clean_message)
+                ):
+                    lang = str(arguments.get("preferred_language") or "en")
+                    btn_result = await whatsapp_service.send_quick_reply_buttons(
+                        to_number,
+                        "Tap *Confirm order* to place this order, or edit your cart first.",
+                        checkout_confirmation_buttons(lang),
+                        config={
+                            "access_token": access_token,
+                            "phone_number_id": phone_number_id,
+                        },
+                        header_text="Ready to order?",
+                        footer_text="You'll confirm before payment",
+                    )
+                    if not btn_result.get("success"):
+                        logger.warning(
+                            "[WHATSAPP] Checkout confirmation buttons failed: %s",
+                            btn_result.get("error"),
+                        )
+
                 # Rent collection: balance / pay / talk quick-reply buttons
                 rent_buttons = arguments.get("send_rent_buttons")
                 if not rent_buttons and isinstance(arguments.get("step_1"), dict):
