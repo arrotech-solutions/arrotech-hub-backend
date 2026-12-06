@@ -1,0 +1,37 @@
+{
+  "id": "family_02_pending_question",
+  "phone": "254711000002",
+  "initial_snapshot": {
+    "sequence": 0,
+    "constraints": {"party_size": 6, "budget_kes": 3000},
+    "pending_question": {
+      "field": "size",
+      "options": ["small", "medium", "large"],
+      "asked_at": "2026-11-28T10:00:00Z"
+    },
+    "last_processed_sequence": 0
+  },
+  "turns": [
+    {
+      "inbound": "large",
+      "inbound_wamid": "wamid.f02.u1",
+      "outbound": "Large it is.",
+      "outbound_wamid": "wamid.f02.a1"
+    }
+  ],
+  "expected": {
+    "snapshot": {
+      "pending_question": null,
+      "known_fields": {"size": {"value": "large"}},
+      "constraints": {"party_size": 6, "budget_kes": 3000}
+    }
+  },
+  "recall_checks": [
+    {"path": "known_fields.size.value", "equals": "large", "from_turns": true},
+    {"path": "constraints.budget_kes", "equals": 3000, "from_turns": false}
+  ],
+  "assemble": {
+    "current_message": "add chai",
+    "must_include": ["large", "3000"]
+  }
+}

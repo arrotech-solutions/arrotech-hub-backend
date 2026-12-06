@@ -68,6 +68,7 @@ ssl/
 !package-lock.json
 !tsconfig.json
 !railway.json
+!tests/evals/fixtures/**/*.json
 
 # Terraform
 .terraform/

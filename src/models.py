@@ -7,7 +7,7 @@ from enum import Enum
 from typing import Any, Dict, List, Optional
 
 from pydantic import BaseModel
-from sqlalchemy import JSON, Boolean, Column, DateTime, Index, Numeric, Float
+from sqlalchemy import JSON, BigInteger, Boolean, Column, DateTime, Index, Numeric, Float
 from sqlalchemy import Enum as SQLEnum
 from sqlalchemy import ForeignKey, Integer, String, Text, UniqueConstraint
 from sqlalchemy.dialects.postgresql import UUID as PG_UUID
@@ -2101,8 +2101,9 @@ class ProcessedWebhookMessage(Base):
     Prevents duplicate processing when the same message is delivered
     multiple times (Meta retries, Celery redelivery, concurrent workers).
 
-    Two-phase lifecycle:
-      1. INSERT with processing_status='started' (claim the message)
+    Lifecycle:
+      0. Durable webhook accept: processing_status='pending' (persist-before-ACK)
+      1. Worker claim: 'pending' → 'started' (or INSERT 'started' on legacy paths)
       2. UPDATE to 'completed' after all side effects finish, or 'failed' on error
 
     The UNIQUE constraint on (user_id, whatsapp_message_id) provides
@@ -2125,9 +2126,16 @@ class ProcessedWebhookMessage(Base):
     # What happened: 'completed', 'order_created', 'auto_reply', 'skipped'
     processing_result = Column(String(32), nullable=True)
 
-    # Two-phase processing lifecycle: 'started' → 'completed' | 'failed'
-    # NULL is treated as 'completed' for backward compatibility.
+    # Two-phase processing lifecycle: 'pending' (durable accept) → 'started'
+    # → 'completed' | 'failed'. NULL is treated as 'completed' for backward compat.
     processing_status = Column(String(16), nullable=True, default="started")
+
+    # Durable webhook accept metadata (Track A — persist-before-ACK)
+    phone_number_id = Column(String(64), nullable=True)
+    sender_wa_id = Column(String(32), nullable=True)
+    conversation_sequence = Column(BigInteger, nullable=True)
+    payload_ref = Column(String(256), nullable=True)
+    received_at = Column(DateTime(timezone=True), nullable=True)
 
     # When processing finished (set on status → 'completed')
     completed_at = Column(DateTime(timezone=True), nullable=True)
@@ -2141,11 +2149,24 @@ class ProcessedWebhookMessage(Base):
     confirmation_sent = Column(Boolean, nullable=False, server_default="false")
     receipt_sent = Column(Boolean, nullable=False, server_default="false")
 
+    # Track A3: recovery poller + DLQ
+    recovery_attempts = Column(Integer, nullable=False, server_default="0")
+    dead_letter_reason = Column(String(256), nullable=True)
+    inbound_snapshot = Column(JSON, nullable=True)
+    last_redispatched_at = Column(DateTime(timezone=True), nullable=True)
+
     created_at = Column(DateTime(timezone=True), server_default=func.now())
 
     __table_args__ = (
         UniqueConstraint("user_id", "whatsapp_message_id", name="uq_processed_user_wa_msg"),
         Index("ix_processed_webhook_created_at", "created_at"),
+        Index(
+            "ix_processed_webhook_conv_seq",
+            "user_id",
+            "phone_number_id",
+            "sender_wa_id",
+            "conversation_sequence",
+        ),
     )
 
 
@@ -2389,6 +2410,71 @@ class CommerceComplaint(Base):
     )
 
     user = relationship("User", foreign_keys=[user_id], backref="commerce_complaints")
+
+
+class CommerceWorkingMemorySnapshot(Base):
+    """Layer B working memory — latest structured snapshot per WhatsApp conversation."""
+
+    __tablename__ = "commerce_working_memory_snapshots"
+
+    user_id = Column(PG_UUID(as_uuid=True), ForeignKey("users.id"), primary_key=True)
+    conversation_id = Column(String(255), primary_key=True)
+    sequence = Column(BigInteger, nullable=False, server_default="0")
+    snapshot = Column(JSON, nullable=False, server_default="{}")
+    updated_at = Column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
+
+    user = relationship("User", foreign_keys=[user_id])
+
+    __table_args__ = (
+        Index(
+            "ix_commerce_wm_user_conv",
+            "user_id",
+            "conversation_id",
+        ),
+    )
+
+
+class CommerceEpisodicEvent(Base):
+    """Layer C append-only episodic turn events (inbound idempotent on wamid)."""
+
+    __tablename__ = "commerce_episodic_events"
+
+    id = Column(PG_UUID(as_uuid=True), primary_key=True, default=uuid.uuid4, index=True)
+    user_id = Column(PG_UUID(as_uuid=True), ForeignKey("users.id"), nullable=False, index=True)
+    conversation_id = Column(String(255), nullable=False, index=True)
+    sequence = Column(BigInteger, nullable=False)
+    event_type = Column(String(32), nullable=False)
+    provider_message_id = Column(String(128), nullable=True)
+    text = Column(Text, nullable=True)
+    payload = Column(JSON, nullable=True)
+    turn_id = Column(String(64), nullable=True)
+    sender = Column(String(128), nullable=True)
+    phone_number_id = Column(String(32), nullable=True)
+    created_at = Column(DateTime(timezone=True), server_default=func.now())
+
+    user = relationship("User", foreign_keys=[user_id])
+
+    __table_args__ = (
+        Index(
+            "ix_commerce_episode_conv_seq",
+            "user_id",
+            "conversation_id",
+            "sequence",
+        ),
+        UniqueConstraint(
+            "user_id",
+            "conversation_id",
+            "sequence",
+            name="uq_commerce_episode_conv_sequence",
+        ),
+        UniqueConstraint(
+            "user_id",
+            "provider_message_id",
+            name="uq_commerce_episode_inbound_wamid",
+        ),
+    )
 
 
 class CommerceRefundAttempt(Base):

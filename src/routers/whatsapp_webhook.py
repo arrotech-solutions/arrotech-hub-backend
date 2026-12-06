@@ -5,6 +5,7 @@ This is the critical piece for enabling auto-reply and chatbot features.
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Query, BackgroundTasks
 from fastapi.responses import PlainTextResponse
+import asyncio
 import logging
 from datetime import datetime
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -13,11 +14,16 @@ from sqlalchemy.orm import selectinload
 from typing import Optional
 import uuid
 
-from ..database import get_db, get_session_maker
+from ..database import get_db, get_session_maker, set_rls_bypass
 from ..models import (
     User, Connection, WhatsAppContact, WhatsAppMessage,
     WhatsAppMessageDirection, WhatsAppMessageStatus,
     WhatsAppBroadcast, WhatsAppBroadcastRecipient,
+)
+from ..services.idempotency_service import (
+    AcceptResult,
+    InboundPersistError,
+    idempotency_service,
 )
 from ..config import settings
 from ..services import WhatsAppService
@@ -73,6 +79,7 @@ async def receive_webhook(
     Receive incoming WhatsApp messages and status updates.
     This is where all the magic happens for auto-reply!
     """
+    await set_rls_bypass(db)
     try:
         raw_body = await request.body()
         signature_header = request.headers.get("X-Hub-Signature-256", "")
@@ -124,20 +131,101 @@ async def receive_webhook(
                 
                 # Handle different types of updates
                 if "messages" in value:
-                    # Primary path: Celery worker (original behaviour).
-                    # Fallback: inline only if queue dispatch fails (no worker / local dev).
-                    _dispatch_whatsapp_incoming(value, background_tasks)
-                    
+                    await accept_and_dispatch_whatsapp_incoming(
+                        value, db, background_tasks
+                    )
+
                 if "statuses" in value:
                     # Message status update (sent, delivered, read)
                     await process_status_updates(value, db)
         
         return {"status": "ok"}
-        
+
+    except InboundPersistError as e:
+        logger.error("[WHATSAPP WEBHOOK] Durable inbound persist failed: %s", e)
+        raise HTTPException(
+            status_code=503,
+            detail="Inbound message persist failed",
+        ) from e
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"[WHATSAPP WEBHOOK] Error processing webhook: {e}")
-        # Always return 200 to prevent Meta from retrying
-        return {"status": "error", "message": str(e)}
+        raise HTTPException(status_code=500, detail="Webhook processing failed") from e
+
+
+async def _resolve_whatsapp_owner_user_id(
+    db: AsyncSession, phone_number_id: Optional[str]
+) -> Optional[uuid.UUID]:
+    """Resolve tenant user_id for the WhatsApp Business phone_number_id."""
+    if not phone_number_id:
+        return None
+    result = await db.execute(
+        select(Connection).filter(
+            Connection.platform == "whatsapp",
+            Connection.status == "active",
+        )
+    )
+    for conn in result.scalars().all():
+        config = conn.config or {}
+        if config.get("phone_number_id") == phone_number_id:
+            return conn.user_id
+    return None
+
+
+async def accept_and_dispatch_whatsapp_incoming(
+    value: dict,
+    db: AsyncSession,
+    background_tasks: Optional[BackgroundTasks],
+) -> None:
+    """Persist inbound wamids before ACK; enqueue processing only for new accepts."""
+    metadata = value.get("metadata", {})
+    phone_number_id = metadata.get("phone_number_id") or ""
+    owner_user_id = await _resolve_whatsapp_owner_user_id(db, phone_number_id)
+
+    should_dispatch = False
+    for msg in value.get("messages", []):
+        wamid = msg.get("id")
+        if not wamid or not owner_user_id:
+            continue
+        ts = msg.get("timestamp")
+        from datetime import timezone as dt_timezone
+
+        try:
+            received_at = (
+                datetime.fromtimestamp(int(ts), tz=dt_timezone.utc)
+                if ts is not None
+                else datetime.now(dt_timezone.utc)
+            )
+        except (TypeError, ValueError, OSError):
+            received_at = datetime.now(dt_timezone.utc)
+        payload_ref = f"wa:{phone_number_id}:{wamid}"
+
+        sender_wa_id = msg.get("from") or ""
+        inbound_snapshot = {
+            "metadata": value.get("metadata") or {"phone_number_id": phone_number_id},
+            "messages": [msg],
+            "contacts": value.get("contacts") or [],
+        }
+        accept = await idempotency_service.accept_inbound_message(
+            db,
+            user_id=owner_user_id,
+            phone_number_id=phone_number_id,
+            wa_message_id=wamid,
+            payload_ref=payload_ref,
+            received_at=received_at,
+            sender_wa_id=sender_wa_id or None,
+            inbound_snapshot=inbound_snapshot,
+        )
+        if accept == AcceptResult.created:
+            should_dispatch = True
+        elif accept == AcceptResult.duplicate and await idempotency_service.inbound_needs_processing_wakeup(
+            db, owner_user_id, wamid
+        ):
+            should_dispatch = True
+
+    if should_dispatch:
+        _dispatch_whatsapp_incoming(value, background_tasks)
 
 
 def _dispatch_whatsapp_incoming(value: dict, background_tasks: Optional[BackgroundTasks]) -> None:
@@ -191,7 +279,12 @@ async def _process_whatsapp_payload_inline(value: dict) -> None:
             logger.error(f"[WHATSAPP WEBHOOK] Inline processing error: {e}", exc_info=True)
 
 
-async def process_incoming_messages(value: dict, db: AsyncSession, background_tasks: Optional[BackgroundTasks] = None):
+async def process_incoming_messages(
+    value: dict,
+    db: AsyncSession,
+    background_tasks: Optional[BackgroundTasks] = None,
+    lease_owner: Optional[str] = None,
+):
     """Process incoming WhatsApp messages."""
     
     messages = value.get("messages", [])
@@ -248,6 +341,7 @@ async def process_incoming_messages(value: dict, db: AsyncSession, background_ta
                                 existing_row.contact_id,
                                 existing_row.id,
                                 True,
+                                lease_owner,
                             )
                         else:
                             await background_process_message(
@@ -255,6 +349,7 @@ async def process_incoming_messages(value: dict, db: AsyncSession, background_ta
                                 existing_row.contact_id,
                                 existing_row.id,
                                 True,
+                                lease_owner,
                             )
                     else:
                         logger.info(
@@ -410,6 +505,14 @@ async def process_incoming_messages(value: dict, db: AsyncSession, background_ta
                         content = CONFIRM_PAY_AGENT_MARKER
                         msg_type = "text"
 
+                    elif btn_id == "checkout_confirm_yes":
+                        content = "YES"
+                        msg_type = "text"
+
+                    elif btn_id == "checkout_cancel":
+                        content = "cancel"
+                        msg_type = "text"
+
                     # ── "I've paid" on the manual payment prompt (no STK) ──
                     # Customer paid via Paybill/Till/Pochi/Send Money and taps to
                     # report it. The agent asks for the M-Pesa confirmation code.
@@ -469,6 +572,40 @@ async def process_incoming_messages(value: dict, db: AsyncSession, background_ta
                         product_ref = btn_id.split(":", 1)[1]
                         remove_label = title or product_ref
                         content = f"remove {remove_label}"
+                        msg_type = "text"
+
+                    # ── Catalog list picker (multi-product search) ──
+                    elif btn_id.startswith("catalog_pick:"):
+                        product_id = btn_id.split(":", 1)[1]
+                        product_name = title or product_id
+                        product_price = ""
+                        price_val = 0.0
+                        if product_id:
+                            try:
+                                from ..services.cache_service import cache_service
+
+                                cached = cache_service.get(
+                                    f"product_card:{phone_number_id}:{product_id}"
+                                )
+                                if cached and isinstance(cached, dict):
+                                    product_name = cached.get("name", product_id)
+                                    price_val = float(cached.get("price", 0) or 0)
+                                    if price_val:
+                                        product_price = f" (KES {price_val:,.0f})"
+                            except Exception as cache_err:
+                                logger.warning(
+                                    "[WHATSAPP WEBHOOK] Catalog list cache lookup: %s",
+                                    cache_err,
+                                )
+                        content = (
+                            f"I want to add {product_name}{product_price} to my cart. "
+                            f"Please show my cart and help me complete the order."
+                        )
+                        pending_cart_item = {
+                            "id": product_id or product_name,
+                            "name": product_name,
+                            "price": price_val,
+                        }
                         msg_type = "text"
 
                     # ── Parse product card button clicks ──
@@ -762,11 +899,19 @@ async def process_incoming_messages(value: dict, db: AsyncSession, background_ta
                     background_process_message,
                     owner_user_id,
                     contact.id,
-                    message.id
+                    message.id,
+                    False,
+                    lease_owner,
                 )
             else:
                 # If no background_tasks (e.g. running inside Celery), await directly
-                await background_process_message(owner_user_id, contact.id, message.id)
+                await background_process_message(
+                    owner_user_id,
+                    contact.id,
+                    message.id,
+                    False,
+                    lease_owner,
+                )
             
         except Exception as e:
             logger.error(f"[WHATSAPP WEBHOOK] Error processing message: {e}")
@@ -777,10 +922,16 @@ async def background_process_message(
     contact_id: uuid.UUID,
     message_id: uuid.UUID,
     already_claimed: bool = False,
+    lease_owner: Optional[str] = None,
 ):
     """Process auto-reply and workflow triggers in the background with a fresh DB session."""
     session_maker = get_session_maker()
     meta_message_id = ""  # Meta's wam.xxx message ID, threaded to downstream ops
+    conv_key_for_lease: Optional[str] = None
+    fifo_owner_for_lease: Optional[str] = None
+    lease_heartbeat_stop: Optional[asyncio.Event] = None
+    lease_heartbeat_task = None
+    fifo_lease_lost: Optional[asyncio.Event] = None
     async with session_maker() as db:
         try:
             # ── RLS: set tenant context for this background session ──
@@ -798,6 +949,76 @@ async def background_process_message(
                 return
 
             meta_message_id = message.whatsapp_message_id or ""
+            fifo_gate_passed = False
+
+            if meta_message_id:
+                from ..services.whatsapp_conversation_fifo import (
+                    DEFAULT_LEASE_TTL_SECONDS,
+                    conversation_key,
+                    evaluate_fifo_gate,
+                    make_worker_owner,
+                    renew_lease,
+                    resolve_inbound_event_identity,
+                )
+
+                fallback_sender = (contact.phone_number or "").strip()
+                fallback_phone = ""
+                try:
+                    from ..models import Connection
+
+                    conn_res = await db.execute(
+                        select(Connection).filter(
+                            Connection.user_id == user_id,
+                            Connection.platform == "whatsapp",
+                            Connection.status == "active",
+                        )
+                    )
+                    conn = conn_res.scalars().first()
+                    if conn and conn.config:
+                        fallback_phone = conn.config.get("phone_number_id") or ""
+                except Exception:
+                    pass
+
+                auth_phone, auth_sender = await resolve_inbound_event_identity(
+                    db,
+                    user_id,
+                    meta_message_id,
+                    fallback_phone_number_id=fallback_phone,
+                    fallback_sender_wa_id=fallback_sender,
+                )
+                fifo_owner_for_lease = lease_owner or make_worker_owner()
+                gate = await evaluate_fifo_gate(
+                    db,
+                    user_id=user_id,
+                    phone_number_id=auth_phone or fallback_phone,
+                    sender_wa_id=auth_sender or fallback_sender,
+                    wa_message_id=meta_message_id,
+                    owner=fifo_owner_for_lease,
+                )
+                if not gate.proceed:
+                    logger.info(
+                        "[WHATSAPP WEBHOOK BG] FIFO defer %s (%s)",
+                        meta_message_id,
+                        gate.reason,
+                    )
+                    return
+                fifo_gate_passed = True
+                if auth_phone and auth_sender:
+                    conv_key_for_lease = conversation_key(
+                        user_id, auth_phone, auth_sender
+                    )
+                    from ..services.whatsapp_conversation_fifo import lease_heartbeat_loop
+
+                    lease_heartbeat_stop = asyncio.Event()
+                    fifo_lease_lost = asyncio.Event()
+                    lease_heartbeat_task = asyncio.create_task(
+                        lease_heartbeat_loop(
+                            conv_key_for_lease,
+                            fifo_owner_for_lease,
+                            lease_heartbeat_stop,
+                            fifo_lease_lost,
+                        )
+                    )
 
             # ── Idempotency Layer 2: two-phase claim prevents duplicate processing ──
             # Phase 1: INSERT with processing_status='started' (or skip if already
@@ -812,7 +1033,11 @@ async def background_process_message(
                 try:
                     from ..services.idempotency_service import idempotency_service, ClaimResult
                     claim = await idempotency_service.claim_message(
-                        db, user_id, meta_message_id
+                        db,
+                        user_id,
+                        meta_message_id,
+                        lease_owner=fifo_owner_for_lease,
+                        fifo_gate_passed=fifo_gate_passed,
                     )
                     if claim == ClaimResult.ALREADY_COMPLETED:
                         logger.info(
@@ -833,6 +1058,26 @@ async def background_process_message(
                             "[WHATSAPP WEBHOOK BG] Idempotency: claimed message %s (result=%s)",
                             meta_message_id, claim.value,
                         )
+                        if conv_key_for_lease and fifo_owner_for_lease:
+                            renewed = await renew_lease(
+                                conv_key_for_lease,
+                                fifo_owner_for_lease,
+                                ttl_seconds=DEFAULT_LEASE_TTL_SECONDS,
+                            )
+                            if not renewed:
+                                logger.warning(
+                                    "[WHATSAPP WEBHOOK BG] FIFO lease lost after claim %s",
+                                    meta_message_id,
+                                )
+                                if fifo_lease_lost is not None:
+                                    fifo_lease_lost.set()
+                                try:
+                                    await idempotency_service.mark_failed(
+                                        db, user_id, meta_message_id
+                                    )
+                                except Exception:
+                                    pass
+                                return
                 except Exception as idemp_err:
                     # If the idempotency check itself fails (e.g. table doesn't
                     # exist yet during migration rollout), log and continue
@@ -980,6 +1225,21 @@ async def background_process_message(
             except Exception as e:
                 logger.error(f"[WHATSAPP WEBHOOK BG] Rate limit check error: {e}")
 
+            if fifo_lease_lost is not None and fifo_lease_lost.is_set():
+                logger.warning(
+                    "[WHATSAPP WEBHOOK BG] FIFO lease lost mid-turn — stopping %s",
+                    meta_message_id,
+                )
+                if meta_message_id:
+                    try:
+                        from ..services.idempotency_service import idempotency_service
+                        await idempotency_service.mark_failed(
+                            db, user_id, meta_message_id
+                        )
+                    except Exception:
+                        pass
+                return
+
             has_agent_workflow = False
             try:
                 from ..services.whatsapp_workflow_trigger import WhatsAppWorkflowTrigger
@@ -989,13 +1249,25 @@ async def background_process_message(
             except Exception as e:
                 logger.warning(f"[WHATSAPP WEBHOOK BG] Agent workflow check failed: {e}")
 
-            # Skip auto-reply when a conversational ordering workflow is active
+            from ..services.whatsapp_conversation_fifo import (
+                FifoLeaseLost,
+                run_until_lease_lost,
+            )
+
+            # Skip auto-reply when a conversational ordering workflow is active.
+            # Side effects race the lease heartbeat so a renew failure cancels them.
+            lease_aborted = False
             if not has_agent_workflow:
                 try:
                     from ..services.whatsapp_auto_reply import auto_reply_engine
-                    await auto_reply_engine.process_incoming_message(
-                        db, user_id, contact, message
+                    await run_until_lease_lost(
+                        auto_reply_engine.process_incoming_message(
+                            db, user_id, contact, message
+                        ),
+                        fifo_lease_lost,
                     )
+                except FifoLeaseLost:
+                    lease_aborted = True
                 except Exception as e:
                     logger.error(f"[WHATSAPP WEBHOOK BG] Auto-reply error: {e}")
             else:
@@ -1005,15 +1277,37 @@ async def background_process_message(
 
             # Trigger workflow automation (always — cart commands handled inside agent).
             # A failed turn stays reprocessable. Do not mark the wamid completed.
+            # The heartbeat keeps renewing during this call; renew failure cancels it.
             workflow_failed = False
-            try:
-                from ..services.whatsapp_workflow_trigger import WhatsAppWorkflowTrigger
-                await WhatsAppWorkflowTrigger.on_message_received(
-                    user_id, contact, message
+            if not lease_aborted:
+                try:
+                    from ..services.whatsapp_workflow_trigger import WhatsAppWorkflowTrigger
+                    await run_until_lease_lost(
+                        WhatsAppWorkflowTrigger.on_message_received(
+                            user_id, contact, message
+                        ),
+                        fifo_lease_lost,
+                    )
+                except FifoLeaseLost:
+                    lease_aborted = True
+                except Exception as e:
+                    logger.error(f"[WHATSAPP WEBHOOK BG] Workflow trigger error: {e}")
+                    workflow_failed = True
+
+            if lease_aborted:
+                logger.warning(
+                    "[WHATSAPP WEBHOOK BG] FIFO lease lost during turn — stopping %s",
+                    meta_message_id,
                 )
-            except Exception as e:
-                logger.error(f"[WHATSAPP WEBHOOK BG] Workflow trigger error: {e}")
-                workflow_failed = True
+                if meta_message_id:
+                    try:
+                        from ..services.idempotency_service import idempotency_service
+                        await idempotency_service.mark_failed(
+                            db, user_id, meta_message_id
+                        )
+                    except Exception:
+                        pass
+                return
 
             # ── Idempotency Phase 2: completed only when the turn finished ──
             if meta_message_id:
@@ -1044,6 +1338,21 @@ async def background_process_message(
                     )
                 except Exception:
                     pass
+        finally:
+            if lease_heartbeat_stop is not None:
+                lease_heartbeat_stop.set()
+            if lease_heartbeat_task is not None:
+                lease_heartbeat_task.cancel()
+                try:
+                    await lease_heartbeat_task
+                except asyncio.CancelledError:
+                    pass
+                except Exception:
+                    pass
+            if conv_key_for_lease and fifo_owner_for_lease:
+                from ..services.whatsapp_conversation_fifo import release_lease
+
+                await release_lease(conv_key_for_lease, fifo_owner_for_lease)
 
 
 async def _update_broadcast_recipient_status(

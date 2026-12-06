@@ -922,6 +922,18 @@ class ConversationalAgentService:
                     )
                 except Exception:
                     pass
+            self._ordering_turn_ctx = None
+            if session_key and order_type not in ("rent_collection", "support"):
+                self._ordering_turn_ctx = {
+                    "db": db,
+                    "user": user,
+                    "session_key": session_key,
+                    "order_type": order_type,
+                    "inbound_text": user_message,
+                    "inbound_wamid": meta_message_id or None,
+                    "outbound_text": None,
+                    "persisted": False,
+                }
             customer_phone = business_config.get("customer_phone", "")
             customer_name = business_config.get("customer_name", "")
             business_phone = business_config.get("business_phone", "")
@@ -993,27 +1005,9 @@ class ConversationalAgentService:
 
             if check_user_message_injection(user_message):
                 logger.warning("[CONV_AGENT] Blocked suspected prompt injection in user message")
-                return {
-                    "response_text": injection_safe_reply(business_name),
-                    "image_urls": [],
-                    "cards": [],
-                    "order_created": False,
-                    "order_cancelled": False,
-                    "order_data": None,
-                    "order_notification": "",
-                    "escalation_triggered": False,
-                    "escalation_notification": "",
-                    "human_handoff": False,
-                    "actions_taken": [{"tool": "guard", "result_summary": "injection_blocked"}],
-                }
-
-            if rails_on:
-                from .commerce_runtime.agent_wiring import away_reply_for_turn
-
-                away = await away_reply_for_turn(db, getattr(user, "id", None))
-                if away:
-                    return {
-                        "response_text": away,
+                return await self._return_ordering_execute(
+                    {
+                        "response_text": injection_safe_reply(business_name),
                         "image_urls": [],
                         "cards": [],
                         "order_created": False,
@@ -1023,8 +1017,34 @@ class ConversationalAgentService:
                         "escalation_triggered": False,
                         "escalation_notification": "",
                         "human_handoff": False,
-                        "actions_taken": [{"tool": "hours", "result_summary": "away"}],
+                        "actions_taken": [
+                            {"tool": "guard", "result_summary": "injection_blocked"}
+                        ],
                     }
+                )
+
+            if rails_on:
+                from .commerce_runtime.agent_wiring import away_reply_for_turn
+
+                away = await away_reply_for_turn(db, getattr(user, "id", None))
+                if away:
+                    return await self._return_ordering_execute(
+                        {
+                            "response_text": away,
+                            "image_urls": [],
+                            "cards": [],
+                            "order_created": False,
+                            "order_cancelled": False,
+                            "order_data": None,
+                            "order_notification": "",
+                            "escalation_triggered": False,
+                            "escalation_notification": "",
+                            "human_handoff": False,
+                            "actions_taken": [
+                                {"tool": "hours", "result_summary": "away"}
+                            ],
+                        }
+                    )
 
             supported_languages = self._parse_supported_languages(
                 business_config.get("supported_languages")
@@ -1062,21 +1082,32 @@ class ConversationalAgentService:
                         reply = rent_release_bot_message(lang, business_name)
                     else:
                         reply = agent_intelligence.get_release_bot_message(lang)
-                    return {
-                        "response_text": reply,
-                        "image_urls": [],
-                        "cards": [],
-                        "order_created": False,
-                        "order_cancelled": False,
-                        "order_data": None,
-                        "order_notification": "",
-                        "escalation_triggered": False,
-                        "escalation_notification": "",
-                        "human_handoff": False,
-                        "send_agent_mode_buttons": None if order_type == "rent_collection" else "assistant",
-                        "send_rent_buttons": "assistant" if order_type == "rent_collection" else None,
-                        "actions_taken": [{"tool": "handoff", "result_summary": "released_to_bot"}],
-                    }
+                    return await self._return_ordering_execute(
+                        {
+                            "response_text": reply,
+                            "image_urls": [],
+                            "cards": [],
+                            "order_created": False,
+                            "order_cancelled": False,
+                            "order_data": None,
+                            "order_notification": "",
+                            "escalation_triggered": False,
+                            "escalation_notification": "",
+                            "human_handoff": False,
+                            "send_agent_mode_buttons": (
+                                None if order_type == "rent_collection" else "assistant"
+                            ),
+                            "send_rent_buttons": (
+                                "assistant" if order_type == "rent_collection" else None
+                            ),
+                            "actions_taken": [
+                                {
+                                    "tool": "handoff",
+                                    "result_summary": "released_to_bot",
+                                }
+                            ],
+                        }
+                    )
 
                 lang_detection = agent_intelligence.detect_language(
                     user_message, supported=supported_languages
@@ -1364,7 +1395,7 @@ class ConversationalAgentService:
                         handoff_payload["send_agent_mode_buttons"] = None
                     else:
                         handoff_payload["send_agent_mode_buttons"] = "staff"
-                    return handoff_payload
+                    return await self._finish_ordering_turn(handoff_payload)
 
             # ── Manual payment reporting (no STK): "I've paid" button + M-Pesa code ──
             if session_key and not session:
@@ -1625,7 +1656,7 @@ class ConversationalAgentService:
                     db=db,
                 )
                 if reservation_result is not None:
-                    return reservation_result
+                    return await self._return_ordering_execute(reservation_result)
 
             # ── Deterministic checkout (Phase 1): capture name/phone/delivery ──
             if session_key:
@@ -2186,21 +2217,28 @@ class ConversationalAgentService:
                     )
 
                 await self._save_to_ccm(session_key, "assistant", reply)
-                return {
-                    "response_text": reply,
-                    "image_urls": [],
-                    "cards": [],
-                    "order_created": True,
-                    "order_cancelled": False,
-                    "order_data": order_data,
-                    "order_notification": order_notification,
-                    "escalation_triggered": False,
-                    "escalation_notification": "",
-                    "human_handoff": False,
-                    "actions_taken": [{"tool": "initiate_mpesa_payment", "result_summary": summary}],
-                    "send_cart_buttons": False,
-                    "send_agent_mode_buttons": None,
-                }
+                return await self._finish_ordering_turn(
+                    {
+                        "response_text": reply,
+                        "image_urls": [],
+                        "cards": [],
+                        "order_created": True,
+                        "order_cancelled": False,
+                        "order_data": order_data,
+                        "order_notification": order_notification,
+                        "escalation_triggered": False,
+                        "escalation_notification": "",
+                        "human_handoff": False,
+                        "actions_taken": [
+                            {
+                                "tool": "initiate_mpesa_payment",
+                                "result_summary": summary,
+                            }
+                        ],
+                        "send_cart_buttons": False,
+                        "send_agent_mode_buttons": None,
+                    }
+                )
 
             # ── Deterministic checkout (Phase 2): create the order on YES ──
             # If we previously captured checkout details (Phase 1) and the customer
@@ -2449,26 +2487,28 @@ class ConversationalAgentService:
                                     body_text=final_text,
                                     lang=lang,
                                 )
-                            return {
-                                "response_text": final_text,
-                                "image_urls": [],
-                                "cards": [],
-                                "order_created": True,
-                                "order_cancelled": False,
-                                "order_data": order_data,
-                                "order_notification": order_notification,
-                                "escalation_triggered": False,
-                                "escalation_notification": "",
-                                "human_handoff": False,
-                                "actions_taken": [
-                                    {
-                                        "tool": "create_order",
-                                        "result_summary": "deterministic_checkout_pay_choice",
-                                    }
-                                ],
-                                "send_cart_buttons": False,
-                                "send_agent_mode_buttons": None,
-                            }
+                            return await self._finish_ordering_turn(
+                                {
+                                    "response_text": final_text,
+                                    "image_urls": [],
+                                    "cards": [],
+                                    "order_created": True,
+                                    "order_cancelled": False,
+                                    "order_data": order_data,
+                                    "order_notification": order_notification,
+                                    "escalation_triggered": False,
+                                    "escalation_notification": "",
+                                    "human_handoff": False,
+                                    "actions_taken": [
+                                        {
+                                            "tool": "create_order",
+                                            "result_summary": "deterministic_checkout_pay_choice",
+                                        }
+                                    ],
+                                    "send_cart_buttons": False,
+                                    "send_agent_mode_buttons": None,
+                                }
+                            )
                         # On failure, fall through to the LLM loop as a safety net.
                         logger.warning(
                             "[CONV_AGENT] Deterministic order creation failed: %s",
@@ -2562,7 +2602,32 @@ class ConversationalAgentService:
                         )
                     except Exception as e:
                         logger.debug("Auto-escalation notification failed: %s", e)
-                    return self._with_rent_landlord_fields(
+                    if order_type == "rent_collection":
+                        return self._with_rent_landlord_fields(
+                            {
+                                "response_text": handoff_msg,
+                                "image_urls": [],
+                                "cards": [],
+                                "order_created": False,
+                                "order_cancelled": False,
+                                "order_data": None,
+                                "order_notification": escalation_notification,
+                                "escalation_triggered": True,
+                                "escalation_notification": escalation_notification,
+                                "human_handoff": True,
+                                "send_rent_buttons": "staff",
+                                "send_agent_mode_buttons": None,
+                                "actions_taken": [
+                                    {
+                                        "tool": "escalate_to_human",
+                                        "result_summary": f"auto:{esc_reason}",
+                                    }
+                                ],
+                            },
+                            order_notification=escalation_notification,
+                            escalated=True,
+                        )
+                    return await self._finish_ordering_turn(
                         {
                             "response_text": handoff_msg,
                             "image_urls": [],
@@ -2570,34 +2635,19 @@ class ConversationalAgentService:
                             "order_created": False,
                             "order_cancelled": False,
                             "order_data": None,
-                            "order_notification": escalation_notification,
+                            "order_notification": "",
                             "escalation_triggered": True,
                             "escalation_notification": escalation_notification,
                             "human_handoff": True,
-                            "send_rent_buttons": "staff",
-                            "send_agent_mode_buttons": None,
+                            "send_agent_mode_buttons": "staff",
                             "actions_taken": [
-                                {"tool": "escalate_to_human", "result_summary": f"auto:{esc_reason}"}
+                                {
+                                    "tool": "escalate_to_human",
+                                    "result_summary": f"auto:{esc_reason}",
+                                }
                             ],
-                        },
-                        order_notification=escalation_notification,
-                        escalated=True,
-                    ) if order_type == "rent_collection" else {
-                        "response_text": handoff_msg,
-                        "image_urls": [],
-                        "cards": [],
-                        "order_created": False,
-                        "order_cancelled": False,
-                        "order_data": None,
-                        "order_notification": "",
-                        "escalation_triggered": True,
-                        "escalation_notification": escalation_notification,
-                        "human_handoff": True,
-                        "send_agent_mode_buttons": "staff",
-                        "actions_taken": [
-                            {"tool": "escalate_to_human", "result_summary": f"auto:{esc_reason}"}
-                        ],
-                    }
+                        }
+                    )
 
             # ── Acknowledgement guard ──
             # "okay", "thanks", "cool", "👍" etc. are the customer closing the
@@ -2682,19 +2732,23 @@ class ConversationalAgentService:
                 except Exception as e:
                     logger.warning(f"[CONV_AGENT] Harness context injection failed: {e}")
 
-            # Load conversation history from CCM
-            messages = await self._load_conversation_history(
+            # Load conversation history (priority assembler for ordering, else CCM)
+            messages, used_assembler = await self._load_conversation_history(
                 session_key=session_key,
-                system_prompt=system_prompt
+                system_prompt=system_prompt,
+                db=db,
+                user=user,
+                order_type=order_type,
+                current_message=user_message,
             )
 
-            # Add current user message unless trigger already persisted identical turn
-            user_stripped = (user_message or "").strip()
-            if messages and messages[-1].get("role") == "user":
-                if (messages[-1].get("content") or "").strip() != user_stripped:
+            if not used_assembler:
+                user_stripped = (user_message or "").strip()
+                if messages and messages[-1].get("role") == "user":
+                    if (messages[-1].get("content") or "").strip() != user_stripped:
+                        messages.append({"role": "user", "content": user_message})
+                elif user_stripped:
                     messages.append({"role": "user", "content": user_message})
-            elif user_stripped:
-                messages.append({"role": "user", "content": user_message})
 
             # Run the inner tool-calling loop (max 3 iterations)
             actions_taken = []
@@ -2788,8 +2842,12 @@ class ConversationalAgentService:
 
                 if response.error:
                     logger.error(f"[CONV_AGENT] LLM error: {response.error}")
-                    return self._fallback_response(
-                        business_name, error_code="llm_error", business_phone=business_phone
+                    return await self._return_ordering_execute(
+                        self._fallback_response(
+                            business_name,
+                            error_code="llm_error",
+                            business_phone=business_phone,
+                        )
                     )
 
                 # If no tool calls, we have the final response
@@ -2853,7 +2911,7 @@ class ConversationalAgentService:
                             payment_received=payment_received,
                             escalated=escalation_triggered,
                         )
-                    return result
+                    return await self._finish_ordering_turn(result)
 
                 # Process tool calls
                 # Add assistant message with tool calls to conversation
@@ -3302,15 +3360,28 @@ class ConversationalAgentService:
                     payment_received=payment_received,
                     escalated=escalation_triggered,
                 )
-            return result
+            return await self._finish_ordering_turn(result)
 
         except Exception as e:
             logger.error(f"[CONV_AGENT] Execute error: {e}", exc_info=True)
-            return self._fallback_response(
+            fallback = self._fallback_response(
                 business_config.get("business_name", "Our Business"),
                 error_code="exception",
                 business_phone=business_config.get("business_phone", ""),
             )
+            self._note_ordering_outbound(
+                (fallback.get("response_text") or "").strip() or None
+            )
+            return fallback
+        finally:
+            try:
+                await self._flush_ordering_turn_memory_in_finally()
+            except Exception as flush_err:
+                logger.warning(
+                    "[CONV_AGENT] ordering memory finally flush failed: %s",
+                    flush_err,
+                )
+            self._ordering_turn_ctx = None
 
     def _detect_channel_platform(self, explicit_platform: Optional[str], session_key: str) -> str:
         """Resolve channel platform for formatting rules."""
@@ -5104,6 +5175,47 @@ This business accepts table reservations. A reservation is SEPARATE from orderin
             tenant_name=business_config.get("tenant_name", ""),
         )
 
+    def _note_ordering_outbound(self, outbound_text: str | None) -> None:
+        ctx = getattr(self, "_ordering_turn_ctx", None)
+        if not ctx:
+            return
+        text = (outbound_text or "").strip()
+        if text:
+            ctx["outbound_text"] = text
+
+    async def _flush_ordering_turn_memory_in_finally(self) -> None:
+        ctx = getattr(self, "_ordering_turn_ctx", None)
+        if not ctx or ctx.get("persisted"):
+            return
+        outbound = ctx.get("outbound_text")
+        try:
+            from .memory_summarizer import persist_ordering_turn_memory
+
+            await persist_ordering_turn_memory(
+                ctx["db"],
+                tenant_id=ctx["user"].id,
+                conversation_id=ctx["session_key"],
+                order_type=ctx["order_type"],
+                inbound_text=ctx["inbound_text"],
+                inbound_wamid=ctx["inbound_wamid"],
+                outbound_text=outbound,
+            )
+            ctx["persisted"] = True
+        except Exception as mem_err:
+            logger.warning(
+                "[CONV_AGENT] ordering memory persist failed: %s", mem_err
+            )
+
+    async def _return_ordering_execute(
+        self, result: Dict[str, Any]
+    ) -> Dict[str, Any]:
+        self._note_ordering_outbound(result.get("response_text"))
+        return result
+
+    async def _finish_ordering_turn(self, result: Dict[str, Any]) -> Dict[str, Any]:
+        self._note_ordering_outbound(result.get("response_text"))
+        return result
+
     async def _cart_fast_path_result(
         self,
         session_key: str,
@@ -5120,6 +5232,7 @@ This business accepts table reservations. A reservation is SEPARATE from orderin
         """
         if session_key and reply:
             await self._save_to_ccm(session_key, "assistant", reply)
+        self._note_ordering_outbound(reply or None)
         return {
             "response_text": reply,
             "image_urls": [],
@@ -5466,35 +5579,123 @@ This business accepts table reservations. A reservation is SEPARATE from orderin
     # ═══════════════════════════════════════════════════════════
 
     async def _load_conversation_history(
-        self, session_key: str, system_prompt: str
-    ) -> List[Dict[str, str]]:
-        """Load conversation history from CCM and format for the LLM."""
-        messages = [{"role": "system", "content": system_prompt}]
+        self,
+        session_key: str,
+        system_prompt: str,
+        *,
+        db: Optional[AsyncSession] = None,
+        user: Optional[User] = None,
+        order_type: str = "general",
+        current_message: str = "",
+    ) -> tuple[List[Dict[str, str]], bool]:
+        """Load conversation history for the LLM; ordering uses priority context assembler."""
+        messages: List[Dict[str, str]] = [{"role": "system", "content": system_prompt}]
 
         if not session_key:
-            return messages
+            return messages, False
 
         try:
+            from ..config import settings
             from .conversation_context_manager import context_manager
 
-            # Try to load session by key
+            assembler_on = bool(getattr(settings, "ORDERING_CONTEXT_ASSEMBLER_ENABLED", True))
+            ordering_turn = order_type not in ("rent_collection", "support") and assembler_on
+
             session = await context_manager.get_session_by_key(session_key)
             if not session:
-                return messages
+                return messages, False
 
-            # Get context messages (includes history)
+            if ordering_turn and db is not None and user is not None:
+                from .commerce_episodic_store import EpisodicEvent, list_episodes_recent
+                from .commerce_runtime.agent_wiring import _state_from_metadata
+                from .commerce_working_memory import load_working_memory
+                from .context_assembler import (
+                    assemble_ordering_context,
+                    ordering_context_fallback,
+                    resolve_ordering_model_id,
+                )
+
+                commerce_state = _state_from_metadata(session.metadata)
+                model_id = resolve_ordering_model_id()
+                ep_limit = int(
+                    getattr(settings, "ORDERING_CONTEXT_EPISODE_TAIL_LIMIT", 200) or 200
+                )
+                try:
+                    working_memory = await load_working_memory(
+                        db,
+                        tenant_id=user.id,
+                        conversation_id=session_key,
+                    )
+                    episodes = await list_episodes_recent(
+                        db,
+                        tenant_id=user.id,
+                        conversation_id=session_key,
+                        limit=ep_limit,
+                    )
+                    if not episodes and session.messages:
+                        for idx, msg in enumerate(session.messages[-40:]):
+                            role = msg.get("role") or "user"
+                            text = msg.get("content") or ""
+                            if not text.strip():
+                                continue
+                            episodes.append(
+                                EpisodicEvent(
+                                    tenant_id=user.id,
+                                    conversation_id=session_key,
+                                    sequence=idx + 1,
+                                    event_type="inbound" if role == "user" else "outbound",
+                                    text=text,
+                                    provider_message_id=f"ccm:{idx}",
+                                )
+                            )
+
+                    assembled = assemble_ordering_context(
+                        model_id=model_id,
+                        system_prompt=system_prompt,
+                        current_message=current_message,
+                        working_memory=working_memory,
+                        commerce_state=commerce_state,
+                        recent_episodes=episodes,
+                        summary=session.summary or "",
+                        long_term_prefs=None,
+                        token_budget=None,
+                    )
+                    tel = assembled.telemetry
+                    logger.debug(
+                        "[CONV_AGENT] ordering context assembled model=%s budget=%s used=%s omitted_eps=%s",
+                        model_id,
+                        tel.token_budget,
+                        tel.token_used,
+                        len(tel.omitted_episode_ids),
+                    )
+                    return assembled.messages, True
+                except Exception as asm_err:
+                    logger.warning(
+                        "[CONV_AGENT] ordering context assembler failed: %s",
+                        asm_err,
+                        exc_info=True,
+                    )
+                    fallback = ordering_context_fallback(
+                        current_message=current_message,
+                        commerce_state=commerce_state,
+                        telemetry_reason="assembler_error",
+                    )
+                    return fallback.messages, True
+
+            max_tokens = getattr(settings, "ORDERING_CONTEXT_TOKEN_BUDGET", None) or getattr(
+                settings, "CCM_MAX_TOKENS", 2000
+            )
             context_messages = await context_manager.get_context_messages(
-                session, system_prompt=system_prompt, max_tokens=2000
+                session, system_prompt=system_prompt, max_tokens=max_tokens
             )
 
             if context_messages and len(context_messages) > 1:
-                # context_messages already includes system prompt, use as-is
-                return context_messages
+                return context_messages, False
 
         except Exception as e:
-            logger.warning(f"[CONV_AGENT] Failed to load CCM history: {e}")
+            logger.warning(f"[CONV_AGENT] Failed to load conversation history: {e}")
 
-        return messages
+        return messages, False
 
     async def _save_to_ccm(self, session_key: str, role: str, content: str):
         """Save a message to CCM conversation history."""
@@ -8736,12 +8937,84 @@ This business accepts table reservations. A reservation is SEPARATE from orderin
 
             import asyncio
 
+            from .whatsapp_ordering_presentation import (
+                CATALOG_CARD_MAX_PRODUCTS,
+                CATALOG_LIST_MIN_PRODUCTS,
+                build_catalog_list_sections,
+                catalog_list_intro,
+                format_product_card_body,
+            )
+
             sent = 0
             failed = 0
             sent_image_urls = []
 
+            list_candidates = products[:10]
+            if len(list_candidates) >= CATALOG_LIST_MIN_PRODUCTS:
+                for idx, product in enumerate(list_candidates):
+                    base_id = str(product.get("id", "")).strip()
+                    safe_id = f"{base_id}_{idx}" if base_id else f"item_{idx}"
+                    from .whatsapp_ordering_helpers import sanitize_product_button_id
+
+                    unique_id = sanitize_product_button_id(safe_id)
+                    product["id"] = unique_id
+                    try:
+                        cache_service.set(
+                            f"product_card:{phone_number_id}:{unique_id}",
+                            {
+                                "name": product.get("name", "Product"),
+                                "price": product.get("price", 0),
+                                "description": (product.get("description", ""))[:200],
+                                "image_url": product.get("image_url", ""),
+                                "currency": currency,
+                            },
+                            expire_seconds=86400,
+                        )
+                    except Exception as cache_err:
+                        logger.warning(
+                            "[CONV_AGENT] Failed to cache catalog list row: %s", cache_err
+                        )
+
+                sections = build_catalog_list_sections(
+                    list_candidates, currency, order_type=order_type
+                )
+                intro = catalog_list_intro(order_type, len(list_candidates), currency)
+                list_result = await whatsapp.send_list_message(
+                    to_number=recipient,
+                    body_text=intro,
+                    button_label="View items",
+                    sections=sections,
+                    config=wa_config,
+                    footer_text="Prices incl. where applicable",
+                )
+                if list_result.get("success"):
+                    await self._persist_agent_whatsapp_outbound(
+                        db,
+                        user,
+                        recipient,
+                        f"[Catalog list: {len(list_candidates)} items]",
+                        message_type="interactive",
+                    )
+                    names = [p.get("name", "Product") for p in list_candidates[:5]]
+                    return {
+                        "success": True,
+                        "result": (
+                            f"Sent catalog list ({len(list_candidates)} items) to the customer"
+                        ),
+                        "cards": products,
+                        "cards_sent": 1,
+                        "cards_failed": 0,
+                        "sent_image_urls": [],
+                        "catalog_list": True,
+                        "list_preview": names,
+                    }
+                logger.warning(
+                    "[CONV_AGENT] Catalog list send failed, falling back to cards: %s",
+                    list_result.get("error"),
+                )
+
             # Pre-cache all product details for button click resolution
-            card_products = products[:5]  # Cap at 5 cards for speed + UX
+            card_products = products[:CATALOG_CARD_MAX_PRODUCTS]
             for idx, product in enumerate(card_products):
                 base_id = str(product.get("id", "")).strip()
                 # Append idx to guarantee uniqueness even if LLM hallucinates duplicate IDs
@@ -8766,7 +9039,7 @@ This business accepts table reservations. A reservation is SEPARATE from orderin
                     logger.warning(f"[CONV_AGENT] Failed to cache product card: {cache_err}")
 
             # Configure button actions based on order_type
-            primary_title = "Add to Cart"
+            primary_title = "Add to cart"
             primary_prefix = "cart"
             if order_type == "real_estate":
                 primary_title = "Inquire"
@@ -8777,11 +9050,18 @@ This business accepts table reservations. A reservation is SEPARATE from orderin
                 name = product.get("name", "Product")
                 price = product.get("price", 0)
                 description = product.get("description", "")
-                
+
                 from .whatsapp_ordering_helpers import sanitize_image_url_for_whatsapp
                 image_url = sanitize_image_url_for_whatsapp(product.get("image_url", ""))
-                
+
                 product_id = product.get("id", str(idx + 1))
+                header_text, card_body = format_product_card_body(
+                    name=name,
+                    price=float(price or 0),
+                    description=description,
+                    currency=currency,
+                    order_type=order_type,
+                )
 
                 try:
                     card_result = await whatsapp.send_product_card(
@@ -8794,6 +9074,9 @@ This business accepts table reservations. A reservation is SEPARATE from orderin
                         config=wa_config,
                         primary_action_title=primary_title,
                         primary_action_id_prefix=primary_prefix,
+                        body_text=card_body,
+                        header_text=header_text if not image_url else None,
+                        footer_text="Tap to continue",
                     )
                     if card_result.get("success"):
                         logger.info(f"[CONV_AGENT] ✅ Sent product card: {name} → {recipient}")

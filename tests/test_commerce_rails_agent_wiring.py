@@ -953,7 +953,9 @@ async def test_present_checkout_confirmation_sets_awaiting_yes(db_session, test_
     assert session.metadata.get("commerce_phase") == "awaiting_yes"
     assert session.metadata.get("awaiting_order_confirmation") is True
     assert session.metadata.get("pending_confirmation")
-    assert "YES" in (presented.get("response_text") or "")
+    summary = presented.get("response_text") or ""
+    assert "Order summary" in summary
+    assert "Confirm your order below" in summary
 
 
 @pytest.mark.asyncio
@@ -1205,7 +1207,9 @@ async def test_collecting_details_stores_a_real_name_and_waits_for_yes(
 
     result, _chat = await _say(agent, session, test_user, db_session, "Asha Wanjiku")
 
-    assert "Name: Asha Wanjiku" in (result.get("response_text") or "")
+    summary = result.get("response_text") or ""
+    assert "Asha Wanjiku" in summary
+    assert "Order summary" in summary
     assert session.metadata.get("commerce_phase") == "awaiting_yes"
     assert (session.metadata.get("checkout_customer") or {}).get("name") == "Asha Wanjiku"
 
@@ -1244,7 +1248,7 @@ async def test_yes_without_phase_represents_and_does_not_place(db_session, test_
     assert result.get("order_created") is not True
     assert session.metadata.get("commerce_phase") == "awaiting_yes"
     text = (result.get("response_text") or "").lower()
-    assert "yes" in text
+    assert "confirm your order below" in text
     assert "placed" not in text
     assert "how can i help" not in text
     chat.assert_not_called()

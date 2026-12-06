@@ -309,6 +309,16 @@ class BaseConfig(BaseSettings):
     CCM_ENABLE_SUMMARIZATION: bool = False  # Auto-summarize old messages via LLM
     CCM_SUMMARY_THRESHOLD: int = 30        # Trigger summarization above this count
 
+    # Ordering context assembler (replaces fixed CCM 2k path for commerce turns)
+    ORDERING_CONTEXT_ASSEMBLER_ENABLED: bool = True
+    ORDERING_AGENT_MODEL: Optional[str] = None  # defaults to OPENAI_BACKGROUND_MODEL
+    OPENAI_BACKGROUND_MODEL: str = "gpt-4o-mini"
+    ORDERING_CONTEXT_TOKEN_BUDGET: int = 8000  # fallback for unknown models
+    ORDERING_CONTEXT_TOKEN_SAFETY_MARGIN: float = 0.85
+    ORDERING_CONTEXT_EPISODE_TAIL_LIMIT: int = 200
+    ORDERING_MEMORY_LIFECYCLE_ENABLED: bool = True
+    ORDERING_MEMORY_LLM_SUMMARIZE: bool = False
+
     # Conversational agent — escalation & multilingual
     AGENT_AUTO_ESCALATION_ENABLED: bool = True
     AGENT_FRUSTRATION_ESCALATION_THRESHOLD: float = 0.65

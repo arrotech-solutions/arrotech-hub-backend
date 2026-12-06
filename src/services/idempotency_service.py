@@ -12,9 +12,9 @@ same inbound message_id.
 
 import logging
 import uuid
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from enum import Enum
-from typing import Optional
+from typing import Any, Dict, Optional
 
 from sqlalchemy import select, update, and_
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -23,7 +23,10 @@ logger = logging.getLogger(__name__)
 
 # If a 'started' record is older than this, we consider it stale
 # (the original processor likely crashed) and allow a retry.
-STALE_THRESHOLD_SECONDS = 300  # 5 minutes
+from .whatsapp_conversation_fifo import FIFO_STALE_CLAIM_ALIGN_SECONDS
+
+# Aligned with Redis FIFO lease TTL so active turns are not stolen at 300s while lease is 900s.
+STALE_THRESHOLD_SECONDS = FIFO_STALE_CLAIM_ALIGN_SECONDS
 
 
 class ClaimResult(str, Enum):
@@ -32,6 +35,16 @@ class ClaimResult(str, Enum):
     ALREADY_COMPLETED = "already_completed"  # Already fully processed — caller should skip
     ALREADY_IN_PROGRESS = "already_in_progress"  # Another worker is actively processing — skip
     STALE_RETRY = "stale_retry"            # Previous attempt is stale — caller should retry
+
+
+class AcceptResult(str, Enum):
+    """Outcome of durable inbound webhook accept (persist-before-ACK)."""
+    created = "created"
+    duplicate = "duplicate"
+
+
+class InboundPersistError(Exception):
+    """Raised when durable inbound accept cannot be committed."""
 
 
 class IdempotencyService:
@@ -47,13 +60,160 @@ class IdempotencyService:
         On error: mark_failed() → allows retry on next attempt
     """
 
+    async def accept_inbound_message(
+        self,
+        db: AsyncSession,
+        *,
+        user_id,
+        phone_number_id: str,
+        wa_message_id: str,
+        payload_ref: str,
+        received_at: datetime,
+        sender_wa_id: Optional[str] = None,
+        inbound_snapshot: Optional[Dict[str, Any]] = None,
+    ) -> AcceptResult:
+        """Durably accept an inbound WhatsApp message before webhook HTTP ACK.
+
+        Inserts a row keyed by (user_id, whatsapp_message_id). A duplicate wamid
+        returns ``AcceptResult.duplicate`` without mutating the existing row.
+        """
+        from ..models import ProcessedWebhookMessage
+        from .whatsapp_conversation_fifo import next_conversation_sequence
+
+        try:
+            from sqlalchemy.dialects.postgresql import insert as pg_insert
+
+            sequence = None
+            if sender_wa_id:
+                sequence = await next_conversation_sequence(
+                    db, user_id, phone_number_id, sender_wa_id
+                )
+
+            stmt = (
+                pg_insert(ProcessedWebhookMessage)
+                .values(
+                    id=uuid.uuid4(),
+                    user_id=user_id,
+                    whatsapp_message_id=wa_message_id,
+                    processing_status="pending",
+                    phone_number_id=phone_number_id,
+                    sender_wa_id=sender_wa_id,
+                    conversation_sequence=sequence,
+                    payload_ref=payload_ref,
+                    received_at=received_at,
+                    inbound_snapshot=inbound_snapshot,
+                )
+                .on_conflict_do_nothing(constraint="uq_processed_user_wa_msg")
+            )
+            result = await db.execute(stmt)
+            await db.commit()
+
+            if result.rowcount == 1:
+                return AcceptResult.created
+            return AcceptResult.duplicate
+        except Exception as exc:
+            await db.rollback()
+            logger.error(
+                "[IDEMPOTENCY] accept_inbound_message failed for %s: %s",
+                wa_message_id,
+                exc,
+            )
+            raise InboundPersistError(str(exc)) from exc
+
+    async def inbound_needs_processing_wakeup(
+        self,
+        db: AsyncSession,
+        user_id,
+        wa_message_id: str,
+    ) -> bool:
+        """True when durable accept exists but processing has not started yet."""
+        from ..models import ProcessedWebhookMessage
+
+        result = await db.execute(
+            select(ProcessedWebhookMessage.processing_status).where(
+                and_(
+                    ProcessedWebhookMessage.user_id == user_id,
+                    ProcessedWebhookMessage.whatsapp_message_id == wa_message_id,
+                )
+            )
+        )
+        status = result.scalar_one_or_none()
+        return status == "pending"
+
+    async def _try_claim_pending_status(
+        self,
+        db: AsyncSession,
+        user_id,
+        wa_message_id: str,
+    ) -> bool:
+        """Atomically transition pending → started. Returns True if this worker won."""
+        from ..models import ProcessedWebhookMessage
+
+        stmt = (
+            update(ProcessedWebhookMessage)
+            .where(
+                and_(
+                    ProcessedWebhookMessage.user_id == user_id,
+                    ProcessedWebhookMessage.whatsapp_message_id == wa_message_id,
+                    ProcessedWebhookMessage.processing_status == "pending",
+                )
+            )
+            .values(
+                processing_status="started",
+            )
+        )
+        result = await db.execute(stmt)
+        if result.rowcount == 1:
+            await db.commit()
+            logger.info(
+                "[IDEMPOTENCY] Atomically claimed pending message %s",
+                wa_message_id,
+            )
+            return True
+        return False
+
+    async def _other_owner_holds_fifo_lease(self, row, lease_owner: Optional[str]) -> bool:
+        """True when a different worker still holds this conversation's FIFO lease."""
+        phone = (getattr(row, "phone_number_id", None) or "").strip()
+        sender = (getattr(row, "sender_wa_id", None) or "").strip()
+        if not phone or not sender or getattr(row, "user_id", None) is None:
+            return False
+        from .whatsapp_conversation_fifo import conversation_key, probe_fifo_lease
+
+        state, holder = await probe_fifo_lease(
+            conversation_key(row.user_id, phone, sender)
+        )
+        if state == "unknown":
+            # Fail closed: do not steal when lease state is ambiguous.
+            return True
+        if state != "held" or not holder:
+            return False
+        if lease_owner and holder == lease_owner:
+            return False
+        return True
+
+    @staticmethod
+    def _claim_stale_reference_at(row) -> datetime:
+        ref = row.received_at or row.created_at
+        if ref is None:
+            return datetime.utcnow()
+        if ref.tzinfo is not None:
+            return ref.astimezone(timezone.utc).replace(tzinfo=None)
+        return ref
+
     async def claim_message(
         self,
         db: AsyncSession,
         user_id,
         wa_message_id: str,
+        lease_owner: Optional[str] = None,
+        *,
+        fifo_gate_passed: bool = False,
     ) -> ClaimResult:
         """Attempt to claim a message for processing.
+
+        ``fifo_gate_passed`` must be True before transitioning pending→started
+        (after FIFO gate). Duplicate delivery paths must leave rows pending.
 
         Uses INSERT … ON CONFLICT DO NOTHING to atomically prevent two
         workers from both claiming the same message.
@@ -101,13 +261,26 @@ class IdempotencyService:
             status = row.processing_status
 
             # NULL or 'completed' → already done
-            if status is None or status == "completed":
+            if status is None or status == "completed" or status == "dead":
                 return ClaimResult.ALREADY_COMPLETED
+
+            if status == "pending":
+                if fifo_gate_passed and await self._try_claim_pending_status(
+                    db, user_id, wa_message_id
+                ):
+                    return ClaimResult.CLAIMED
+                return ClaimResult.ALREADY_IN_PROGRESS
 
             # 'failed' → allow retry by resetting to 'started'
             if status == "failed":
+                if await self._other_owner_holds_fifo_lease(row, lease_owner):
+                    logger.info(
+                        "[IDEMPOTENCY] Not reclaiming failed message %s; "
+                        "FIFO lease held by another owner",
+                        wa_message_id,
+                    )
+                    return ClaimResult.ALREADY_IN_PROGRESS
                 row.processing_status = "started"
-                row.created_at = datetime.utcnow()
                 await db.commit()
                 logger.info(
                     "[IDEMPOTENCY] Reclaiming failed message %s for retry",
@@ -117,10 +290,17 @@ class IdempotencyService:
 
             # 'started' → check if stale
             if status == "started":
-                age = datetime.utcnow() - (row.created_at.replace(tzinfo=None) if row.created_at else datetime.utcnow())
+                ref = self._claim_stale_reference_at(row)
+                age = datetime.utcnow() - ref
                 if age > timedelta(seconds=STALE_THRESHOLD_SECONDS):
-                    # Stale — previous worker likely crashed; reclaim
-                    row.created_at = datetime.utcnow()
+                    if await self._other_owner_holds_fifo_lease(row, lease_owner):
+                        logger.info(
+                            "[IDEMPOTENCY] Not reclaiming stale message %s; "
+                            "FIFO lease held by another owner",
+                            wa_message_id,
+                        )
+                        return ClaimResult.ALREADY_IN_PROGRESS
+                    # Stale — previous worker likely crashed; reclaim without resetting clock
                     await db.commit()
                     logger.info(
                         "[IDEMPOTENCY] Reclaiming stale message %s (age=%ss) for retry",
@@ -184,6 +364,116 @@ class IdempotencyService:
                 wa_message_id,
                 e,
             )
+
+    @staticmethod
+    def conversation_confirmation_order_key(
+        user_id, phone_number_id: str, sender_wa_id: str
+    ) -> str:
+        """Tenant + session + confirmation scope for at-most-one place."""
+        return f"{user_id}:{phone_number_id}:{sender_wa_id}:confirmation"
+
+    async def claim_conversation_confirmation_order(
+        self,
+        db: AsyncSession,
+        user_id,
+        *,
+        phone_number_id: str,
+        sender_wa_id: str,
+    ) -> tuple:
+        """Claim order creation on the conversation anchor wamid (lowest sequence)."""
+        from ..models import ProcessedWebhookMessage
+
+        anchor = (
+            await db.execute(
+                select(ProcessedWebhookMessage.whatsapp_message_id)
+                .where(
+                    and_(
+                        ProcessedWebhookMessage.user_id == user_id,
+                        ProcessedWebhookMessage.phone_number_id == phone_number_id,
+                        ProcessedWebhookMessage.sender_wa_id == sender_wa_id,
+                        ProcessedWebhookMessage.conversation_sequence.isnot(None),
+                    )
+                )
+                .order_by(ProcessedWebhookMessage.conversation_sequence.asc())
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        if not anchor:
+            return False, None
+        _ = self.conversation_confirmation_order_key(
+            user_id, phone_number_id, sender_wa_id
+        )
+        return await self.claim_order_creation(db, user_id, anchor)
+
+    async def finalize_conversation_confirmation_order(
+        self,
+        db: AsyncSession,
+        user_id,
+        *,
+        phone_number_id: str,
+        sender_wa_id: str,
+        order_id: str,
+    ) -> None:
+        """Finalize order on the same anchor wamid used for confirmation place."""
+        from ..models import ProcessedWebhookMessage
+
+        anchor = (
+            await db.execute(
+                select(ProcessedWebhookMessage.whatsapp_message_id)
+                .where(
+                    and_(
+                        ProcessedWebhookMessage.user_id == user_id,
+                        ProcessedWebhookMessage.phone_number_id == phone_number_id,
+                        ProcessedWebhookMessage.sender_wa_id == sender_wa_id,
+                        ProcessedWebhookMessage.conversation_sequence.isnot(None),
+                    )
+                )
+                .order_by(ProcessedWebhookMessage.conversation_sequence.asc())
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        if anchor:
+            await self.finalize_order_creation(db, user_id, anchor, order_id)
+
+    async def mark_dead(
+        self,
+        db: AsyncSession,
+        user_id,
+        wa_message_id: str,
+        reason: str,
+    ) -> bool:
+        """Dead-letter only pending/failed rows; never steal completed/started turns."""
+        from ..models import ProcessedWebhookMessage
+
+        safe_reason = (reason or "unknown")[:240]
+        try:
+            result = await db.execute(
+                update(ProcessedWebhookMessage)
+                .where(
+                    and_(
+                        ProcessedWebhookMessage.user_id == user_id,
+                        ProcessedWebhookMessage.whatsapp_message_id == wa_message_id,
+                        ProcessedWebhookMessage.processing_status.in_(
+                            ("pending", "failed")
+                        ),
+                    )
+                )
+                .values(
+                    processing_status="dead",
+                    dead_letter_reason=safe_reason,
+                    processing_result="dead_letter",
+                    completed_at=datetime.utcnow(),
+                )
+            )
+            await db.commit()
+            return result.rowcount > 0
+        except Exception as e:
+            logger.warning(
+                "[IDEMPOTENCY] mark_dead failed for %s: %s",
+                wa_message_id,
+                e,
+            )
+            return False
 
     async def mark_failed(
         self,

@@ -1,0 +1,43 @@
+{
+  "id": "family_16_human_handoff",
+  "phone": "254711000016",
+  "commerce_state": {
+    "cart_lines": [{"product_id": "chai-1", "name": "Chai", "qty": 1}],
+    "phase": "cart",
+    "order_id": null,
+    "payment_status": null
+  },
+  "turns": [
+    {
+      "inbound": "Dinner for 4 budget 2500",
+      "inbound_wamid": "wamid.f16.u1",
+      "outbound": "Noted.",
+      "outbound_wamid": "wamid.f16.a1"
+    },
+    {
+      "inbound": "I need a human please",
+      "inbound_wamid": "wamid.f16.u2",
+      "outbound": "Connecting you to staff.",
+      "outbound_wamid": "wamid.f16.a2"
+    }
+  ],
+  "handoff": {
+    "session_metadata": {"human_handoff": true, "handoff_reason": "customer_request"},
+    "inbound_under_handoff": "can you add more chai?",
+    "packet_must_include": {
+      "constraints": {"budget_kes": 2500},
+      "commerce": {"cart_lines": [{"name": "Chai"}]},
+      "human_handoff": true,
+      "ai_handling": false
+    },
+    "packet_fields_present": [
+      "working_memory.constraints",
+      "commerce.cart_lines",
+      "recent_customer_messages",
+      "human_handoff"
+    ]
+  },
+  "recall_checks": [
+    {"path": "constraints.budget_kes", "equals": 2500, "from_turns": true}
+  ]
+}

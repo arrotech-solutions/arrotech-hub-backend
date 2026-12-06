@@ -1,0 +1,18 @@
+{
+  "id": "family_12_tenant_isolation",
+  "phone": "254711000012",
+  "shared_phone": true,
+  "turns": [
+    {
+      "inbound": "tenant A secret budget 1111",
+      "inbound_wamid": "wamid.f12.a1",
+      "outbound": "OK A",
+      "outbound_wamid": "wamid.f12.a2"
+    }
+  ],
+  "expected": {
+    "snapshot": {
+      "constraints": {"budget_kes": 1111}
+    }
+  }
+}

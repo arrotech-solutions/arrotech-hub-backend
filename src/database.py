@@ -180,6 +180,26 @@ async def get_db() -> AsyncGenerator[AsyncSession, None]:
             await session.close()
 
 
+async def set_rls_bypass(session: AsyncSession) -> None:
+    """Bypass row-level security on this session (global / system paths).
+
+    Used for inbound webhooks and Celery workers that must resolve tenants
+    across ``connections`` before setting per-tenant context.
+    """
+    if session.bind and session.bind.dialect.name == "sqlite":
+        return
+
+    session.sync_session.info["bypass_rls"] = True
+    session.sync_session.info["tenant_id"] = None
+
+    if session.in_transaction():
+        from sqlalchemy import text
+        try:
+            await session.execute(text("SELECT set_config('app.bypass_rls', 'true', true)"))
+        except Exception:
+            pass
+
+
 async def set_tenant_context(session: AsyncSession, user_id) -> None:
     """Set the RLS tenant context on an existing database session.
 
@@ -242,17 +262,7 @@ async def system_session() -> AsyncGenerator[AsyncSession, None]:
     """
     session_maker = get_session_maker()
     async with session_maker() as session:
-        session.sync_session.info["bypass_rls"] = True
-        session.sync_session.info["tenant_id"] = None
-        
-        # Also apply immediately if a transaction is already active
-        if session.in_transaction():
-            from sqlalchemy import text
-            try:
-                await session.execute(text("SELECT set_config('app.bypass_rls', 'true', true)"))
-            except Exception:
-                pass
-        
+        await set_rls_bypass(session)
         try:
             yield session
         finally:

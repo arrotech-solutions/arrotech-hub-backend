@@ -1,0 +1,26 @@
+{
+  "id": "family_05_correction",
+  "phone": "254711000005",
+  "initial_snapshot": {
+    "sequence": 0,
+    "constraints": {"party_size": 4, "budget_kes": 2500},
+    "known_fields": {"party_size": {"value": 4}},
+    "last_processed_sequence": 0
+  },
+  "turns": [
+    {
+      "inbound": "make it 10",
+      "inbound_wamid": "wamid.f05.u1",
+      "outbound": "Updated to 10 guests.",
+      "outbound_wamid": "wamid.f05.a1"
+    }
+  ],
+  "expected": {
+    "snapshot": {
+      "constraints": {"party_size": 10, "budget_kes": 2500}
+    }
+  },
+  "recall_checks": [
+    {"path": "constraints.party_size", "equals": 10}
+  ]
+}

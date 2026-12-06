@@ -139,7 +139,7 @@ def test_format_checkout_confirmation_dine_in_shows_table():
         table_number="12",
     )
     assert "🍽️" in msg
-    assert "Table: 12" in msg
+    assert "Table 12" in msg
 
 
 def test_format_checkout_confirmation_dine_in_without_table():

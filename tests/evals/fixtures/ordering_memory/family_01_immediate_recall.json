@@ -1,0 +1,26 @@
+{
+  "id": "family_01_immediate_recall",
+  "phone": "254711000001",
+  "turns": [
+    {
+      "inbound": "2x pilau for delivery",
+      "inbound_wamid": "wamid.f01.u1",
+      "outbound": "Noted two pilau.",
+      "outbound_wamid": "wamid.f01.a1"
+    },
+    {
+      "inbound": "same quantity please",
+      "inbound_wamid": "wamid.f01.u2",
+      "outbound": "Still two plates.",
+      "outbound_wamid": "wamid.f01.a2"
+    }
+  ],
+  "expected": {
+    "snapshot": {
+      "known_fields": {"quantity": {"value": 2}}
+    }
+  },
+  "recall_checks": [
+    {"path": "known_fields.quantity.value", "equals": 2, "from_turns": true}
+  ]
+}

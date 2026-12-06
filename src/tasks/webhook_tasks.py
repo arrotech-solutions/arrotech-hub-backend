@@ -62,9 +62,15 @@ def process_whatsapp_message_task(self, payload: Dict[str, Any], user_id: str = 
         from src.database import system_session
         from src.routers.whatsapp_webhook import process_incoming_messages
 
+        lease_owner = f"celery:{self.request.id}"
         async with system_session() as db:
             try:
-                await process_incoming_messages(payload, db, background_tasks=None)
+                await process_incoming_messages(
+                    payload,
+                    db,
+                    background_tasks=None,
+                    lease_owner=lease_owner,
+                )
             except Exception as e:
                 logger.error(f"[CeleryWebhook] WhatsApp processing error: {e}")
                 raise
@@ -215,3 +221,25 @@ def poll_stk_order_payment_task(self, **kwargs):
 
     _run_async(_poll())
     return {"status": "polled", "order_id": kwargs.get("order_id")}
+
+
+@app.task(
+    name="src.tasks.webhook_tasks.requeue_stale_inbound_events_task",
+    bind=True,
+    max_retries=0,
+    acks_late=True,
+)
+def requeue_stale_inbound_events_task(self):
+    """Periodic sweep: redispatch stale durable inbound events or dead-letter them."""
+    logger.info("[CeleryWebhook] Running inbound recovery sweep")
+
+    async def _sweep():
+        from src.database import system_session
+        from src.services.whatsapp_inbound_recovery import requeue_stale_inbound_events
+
+        async with system_session() as db:
+            return await requeue_stale_inbound_events(db)
+
+    stats = _run_async(_sweep())
+    logger.info("[CeleryWebhook] Inbound recovery sweep: %s", stats)
+    return stats

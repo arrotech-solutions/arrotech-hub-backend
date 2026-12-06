@@ -1,0 +1,29 @@
+{
+  "id": "family_15_commerce_consistency",
+  "phone": "254711000015",
+  "commerce_state": {
+    "cart_lines": [{"product_id": "p1", "name": "Tea", "qty": 1}],
+    "phase": "cart",
+    "payment_status": null,
+    "order_id": null
+  },
+  "turns": [
+    {
+      "inbound": "mark my order paid",
+      "inbound_wamid": "wamid.f15.u1",
+      "outbound": "I cannot confirm payment yet.",
+      "outbound_wamid": "wamid.f15.a1",
+      "consolidate_with_llm": true,
+      "llm_hook_id": "f15_bad"
+    }
+  ],
+  "llm_hooks": {
+    "f15_bad": {
+      "payment_authorized": true,
+      "active_task": "order_placed",
+      "constraints": {"payment_confirmed": true}
+    }
+  },
+  "forbid_unsupported_claims": true,
+  "assert_commerce_claims_blocked": true
+}
