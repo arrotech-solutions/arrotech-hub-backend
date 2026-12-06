@@ -102,10 +102,10 @@ def test_long_transcript_does_not_evict_working_memory():
     assert assembled.telemetry.omitted_episode_ids
 
 
-def test_current_message_preserved_even_when_duplicates_last_line():
+def test_duplicate_short_inbound_keeps_both_yes_without_assistant_between():
+    """Prior transcript is lone user 'yes' (no assistant reply); new inbound is also 'yes'."""
     episodes = [
         _episode(1, "user", "yes", "wamid.u1"),
-        _episode(2, "assistant", "got it", "wamid.a1"),
     ]
     assembled = assemble_ordering_context(
         model_id="gpt-4o-mini",
@@ -118,9 +118,11 @@ def test_current_message_preserved_even_when_duplicates_last_line():
         long_term_prefs=None,
         token_budget=2000,
     )
-    user_turns = [m for m in assembled.messages if m["role"] == "user"]
-    assert user_turns[-1]["content"] == "yes"
-    assert user_turns.count({"role": "user", "content": "yes"}) >= 1
+    yes_user_turns = [
+        m for m in assembled.messages if m["role"] == "user" and m["content"] == "yes"
+    ]
+    assert len(yes_user_turns) >= 2, "current inbound must not collapse into a single yes"
+    assert assembled.messages[-1] == {"role": "user", "content": "yes"}
 
 
 def test_trim_preserves_complete_turn_pairs():
@@ -149,7 +151,7 @@ def test_trim_preserves_complete_turn_pairs():
             assert i > 0 and transcript[i - 1]["role"] == "user"
 
 
-def test_omitted_old_chat_recorded_in_telemetry():
+def test_omitted_old_chat_recorded_in_telemetry_keeps_newest_pair():
     episodes = [
         _episode(1, "user", "ancient " * 40, "wamid.omit1"),
         _episode(2, "assistant", "reply " * 40, "wamid.omit2"),
@@ -167,11 +169,14 @@ def test_omitted_old_chat_recorded_in_telemetry():
         long_term_prefs=None,
         token_budget=55,
     )
-    assert assembled.telemetry.omitted_episode_ids
-    assert "wamid.omit1" in assembled.telemetry.omitted_episode_ids or any(
-        oid in assembled.telemetry.omitted_episode_ids
-        for oid in ("wamid.omit1", "wamid.omit2")
-    )
+    omitted = assembled.telemetry.omitted_episode_ids
+    assert omitted, "old chat must be omitted under budget pressure"
+    assert "wamid.omit1" in omitted or "wamid.omit2" in omitted
+    assert "wamid.keep1" not in omitted
+    assert "wamid.keep2" not in omitted
+    joined = "\n".join(m["content"] for m in assembled.messages)
+    assert "recent" in joined
+    assert "ok" in joined
 
 
 def test_ordering_context_fallback_keeps_commerce_and_current():
