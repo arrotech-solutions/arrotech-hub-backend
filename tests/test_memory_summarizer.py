@@ -185,6 +185,27 @@ async def test_failure_does_not_delete_unsummarized_episodes(db_session, test_us
 
 
 @pytest.mark.asyncio
+async def test_llm_merge_rejects_invented_budget(test_user):
+    tenant_id = test_user.id
+    conv = "ccm:whatsapp:" + str(tenant_id) + ":254711100000"
+    previous = _base_snapshot(tenant_id, conv)
+    episodes = [
+        _ep(tenant_id, conv, 1, role="user", text="make it 8", wamid="wamid.inv2"),
+    ]
+
+    async def invent_llm(**_kwargs: Any) -> dict[str, Any]:
+        return {"constraints": {"party_size": 8, "budget_kes": 123456}}
+
+    outcome = await consolidate_memory(
+        episodes=episodes,
+        previous_snapshot=previous,
+        llm_consolidate=invent_llm,
+    )
+    assert outcome.snapshot.constraints["party_size"] == 8
+    assert outcome.snapshot.constraints["budget_kes"] == 3000
+
+
+@pytest.mark.asyncio
 async def test_next_turn_loads_consolidated_facts(db_session, test_user):
     tenant_id = test_user.id
     conv = "ccm:whatsapp:" + str(tenant_id) + ":254799988877"

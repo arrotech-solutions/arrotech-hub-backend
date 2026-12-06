@@ -278,7 +278,14 @@ class ConversationContextManager:
             session
         ):
             if CCM_ENABLE_SUMMARIZATION and len(session.messages) > CCM_SUMMARY_THRESHOLD:
-                await self._summarize_old_messages(session)
+                try:
+                    await self._summarize_old_messages(session)
+                except Exception as sum_err:
+                    logger.warning(
+                        "[CCM] Summarization error for %s: %s — preserving raw messages",
+                        session.session_key,
+                        sum_err,
+                    )
             else:
                 session.messages = session.messages[-CCM_MAX_MESSAGES:]
 

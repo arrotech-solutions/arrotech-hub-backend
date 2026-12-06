@@ -83,6 +83,133 @@ def _deep_merge_dict(base: dict[str, Any], patch: dict[str, Any]) -> dict[str, A
     return out
 
 
+def _corpus_from_episodes(episodes: list[EpisodicEvent]) -> str:
+    return "\n".join(_user_text(ev) for ev in episodes if _user_text(ev)).lower()
+
+
+def _corpus_from_snapshot(snapshot: WorkingMemorySnapshot) -> str:
+    return snapshot.model_dump_json().lower()
+
+
+def _numbers_in_corpus(corpus: str) -> set[str]:
+    return set(re.findall(r"\d+", corpus))
+
+
+def _token_in_corpus(token: str, corpus: str) -> bool:
+    needle = token.lower().strip()
+    if not needle:
+        return False
+    return needle in corpus
+
+
+def _value_grounded_in(value: Any, corpus: str) -> bool:
+    if value is None:
+        return True
+    if isinstance(value, bool):
+        return _token_in_corpus(str(value).lower(), corpus)
+    if isinstance(value, (int, float)):
+        return str(int(value)) in _numbers_in_corpus(corpus)
+    if isinstance(value, str):
+        return _token_in_corpus(value, corpus)
+    if isinstance(value, dict):
+        if "value" in value:
+            return _value_grounded_in(value.get("value"), corpus)
+        return all(_value_grounded_in(v, corpus) for v in value.values())
+    if isinstance(value, list):
+        return all(_value_grounded_in(item, corpus) for item in value)
+    return False
+
+
+def _value_allowed(
+    value: Any, *, episode_corpus: str, prior_corpus: str
+) -> bool:
+    combined = f"{episode_corpus}\n{prior_corpus}"
+    if _value_grounded_in(value, combined):
+        return True
+    return _value_grounded_in(value, prior_corpus)
+
+
+def _filter_grounded_patch(
+    patch: dict[str, Any],
+    episodes: list[EpisodicEvent],
+    snapshot: WorkingMemorySnapshot,
+) -> dict[str, Any]:
+    """Drop LLM fields not supported by episode text or the prior snapshot."""
+    episode_corpus = _corpus_from_episodes(episodes)
+    prior_corpus = _corpus_from_snapshot(snapshot)
+    allowed: dict[str, Any] = {}
+
+    for key, value in patch.items():
+        if key in _FORBIDDEN_PATCH_KEYS:
+            continue
+        if key == "pending_question":
+            if value is None:
+                allowed[key] = None
+                continue
+            if isinstance(value, PendingQuestion):
+                pq = value
+            else:
+                try:
+                    pq = PendingQuestion.model_validate(value)
+                except Exception:
+                    continue
+            if pq.field and _token_in_corpus(pq.field, episode_corpus):
+                if all(
+                    _token_in_corpus(opt, episode_corpus) for opt in (pq.options or [])
+                ):
+                    allowed[key] = pq
+            continue
+        if key in ("constraints", "entities", "explicit_preferences"):
+            if not isinstance(value, dict):
+                continue
+            kept: dict[str, Any] = {}
+            for sub_key, sub_val in value.items():
+                if _value_allowed(
+                    sub_val,
+                    episode_corpus=episode_corpus,
+                    prior_corpus=prior_corpus,
+                ):
+                    kept[sub_key] = sub_val
+            if kept:
+                allowed[key] = kept
+            continue
+        if key == "known_fields" and isinstance(value, dict):
+            kept_fields: dict[str, Any] = {}
+            for field, payload in value.items():
+                if not _value_allowed(
+                    payload, episode_corpus=episode_corpus, prior_corpus=prior_corpus
+                ):
+                    continue
+                kept_fields[field] = payload
+            if kept_fields:
+                allowed[key] = kept_fields
+            continue
+        if key in (
+            "missing_fields",
+            "unresolved_ambiguities",
+            "corrections",
+            "selected_options",
+            "rejected_options",
+        ):
+            if isinstance(value, list) and _value_allowed(
+                value, episode_corpus=episode_corpus, prior_corpus=prior_corpus
+            ):
+                allowed[key] = value
+            continue
+        if isinstance(value, str):
+            if _token_in_corpus(value, episode_corpus) or _token_in_corpus(
+                value, prior_corpus
+            ):
+                allowed[key] = value
+            continue
+        if _value_allowed(
+            value, episode_corpus=episode_corpus, prior_corpus=prior_corpus
+        ):
+            allowed[key] = value
+
+    return allowed
+
+
 def _apply_patch(
     snapshot: WorkingMemorySnapshot, patch: dict[str, Any]
 ) -> WorkingMemorySnapshot:
@@ -292,7 +419,8 @@ async def consolidate_memory(
 
     deterministic = _apply_deterministic_updates(base, pending)
     try:
-        patch = await llm_consolidate(episodes=pending, snapshot=deterministic)
+        raw_patch = await llm_consolidate(episodes=pending, snapshot=deterministic)
+        patch = _filter_grounded_patch(raw_patch, pending, deterministic)
         final = _apply_patch(deterministic, patch)
         final.last_processed_sequence = compacted
         return ConsolidationOutcome(

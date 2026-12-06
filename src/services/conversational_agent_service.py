@@ -922,6 +922,17 @@ class ConversationalAgentService:
                     )
                 except Exception:
                     pass
+            self._ordering_turn_ctx = None
+            if session_key and order_type not in ("rent_collection", "support"):
+                self._ordering_turn_ctx = {
+                    "db": db,
+                    "user": user,
+                    "session_key": session_key,
+                    "order_type": order_type,
+                    "inbound_text": user_message,
+                    "inbound_wamid": meta_message_id or None,
+                    "persisted": False,
+                }
             customer_phone = business_config.get("customer_phone", "")
             customer_name = business_config.get("customer_name", "")
             business_phone = business_config.get("business_phone", "")
@@ -1364,7 +1375,7 @@ class ConversationalAgentService:
                         handoff_payload["send_agent_mode_buttons"] = None
                     else:
                         handoff_payload["send_agent_mode_buttons"] = "staff"
-                    return handoff_payload
+                    return await self._finish_ordering_turn(handoff_payload)
 
             # ── Manual payment reporting (no STK): "I've paid" button + M-Pesa code ──
             if session_key and not session:
@@ -2186,21 +2197,28 @@ class ConversationalAgentService:
                     )
 
                 await self._save_to_ccm(session_key, "assistant", reply)
-                return {
-                    "response_text": reply,
-                    "image_urls": [],
-                    "cards": [],
-                    "order_created": True,
-                    "order_cancelled": False,
-                    "order_data": order_data,
-                    "order_notification": order_notification,
-                    "escalation_triggered": False,
-                    "escalation_notification": "",
-                    "human_handoff": False,
-                    "actions_taken": [{"tool": "initiate_mpesa_payment", "result_summary": summary}],
-                    "send_cart_buttons": False,
-                    "send_agent_mode_buttons": None,
-                }
+                return await self._finish_ordering_turn(
+                    {
+                        "response_text": reply,
+                        "image_urls": [],
+                        "cards": [],
+                        "order_created": True,
+                        "order_cancelled": False,
+                        "order_data": order_data,
+                        "order_notification": order_notification,
+                        "escalation_triggered": False,
+                        "escalation_notification": "",
+                        "human_handoff": False,
+                        "actions_taken": [
+                            {
+                                "tool": "initiate_mpesa_payment",
+                                "result_summary": summary,
+                            }
+                        ],
+                        "send_cart_buttons": False,
+                        "send_agent_mode_buttons": None,
+                    }
+                )
 
             # ── Deterministic checkout (Phase 2): create the order on YES ──
             # If we previously captured checkout details (Phase 1) and the customer
@@ -2449,26 +2467,28 @@ class ConversationalAgentService:
                                     body_text=final_text,
                                     lang=lang,
                                 )
-                            return {
-                                "response_text": final_text,
-                                "image_urls": [],
-                                "cards": [],
-                                "order_created": True,
-                                "order_cancelled": False,
-                                "order_data": order_data,
-                                "order_notification": order_notification,
-                                "escalation_triggered": False,
-                                "escalation_notification": "",
-                                "human_handoff": False,
-                                "actions_taken": [
-                                    {
-                                        "tool": "create_order",
-                                        "result_summary": "deterministic_checkout_pay_choice",
-                                    }
-                                ],
-                                "send_cart_buttons": False,
-                                "send_agent_mode_buttons": None,
-                            }
+                            return await self._finish_ordering_turn(
+                                {
+                                    "response_text": final_text,
+                                    "image_urls": [],
+                                    "cards": [],
+                                    "order_created": True,
+                                    "order_cancelled": False,
+                                    "order_data": order_data,
+                                    "order_notification": order_notification,
+                                    "escalation_triggered": False,
+                                    "escalation_notification": "",
+                                    "human_handoff": False,
+                                    "actions_taken": [
+                                        {
+                                            "tool": "create_order",
+                                            "result_summary": "deterministic_checkout_pay_choice",
+                                        }
+                                    ],
+                                    "send_cart_buttons": False,
+                                    "send_agent_mode_buttons": None,
+                                }
+                            )
                         # On failure, fall through to the LLM loop as a safety net.
                         logger.warning(
                             "[CONV_AGENT] Deterministic order creation failed: %s",
@@ -2562,7 +2582,32 @@ class ConversationalAgentService:
                         )
                     except Exception as e:
                         logger.debug("Auto-escalation notification failed: %s", e)
-                    return self._with_rent_landlord_fields(
+                    if order_type == "rent_collection":
+                        return self._with_rent_landlord_fields(
+                            {
+                                "response_text": handoff_msg,
+                                "image_urls": [],
+                                "cards": [],
+                                "order_created": False,
+                                "order_cancelled": False,
+                                "order_data": None,
+                                "order_notification": escalation_notification,
+                                "escalation_triggered": True,
+                                "escalation_notification": escalation_notification,
+                                "human_handoff": True,
+                                "send_rent_buttons": "staff",
+                                "send_agent_mode_buttons": None,
+                                "actions_taken": [
+                                    {
+                                        "tool": "escalate_to_human",
+                                        "result_summary": f"auto:{esc_reason}",
+                                    }
+                                ],
+                            },
+                            order_notification=escalation_notification,
+                            escalated=True,
+                        )
+                    return await self._finish_ordering_turn(
                         {
                             "response_text": handoff_msg,
                             "image_urls": [],
@@ -2570,34 +2615,19 @@ class ConversationalAgentService:
                             "order_created": False,
                             "order_cancelled": False,
                             "order_data": None,
-                            "order_notification": escalation_notification,
+                            "order_notification": "",
                             "escalation_triggered": True,
                             "escalation_notification": escalation_notification,
                             "human_handoff": True,
-                            "send_rent_buttons": "staff",
-                            "send_agent_mode_buttons": None,
+                            "send_agent_mode_buttons": "staff",
                             "actions_taken": [
-                                {"tool": "escalate_to_human", "result_summary": f"auto:{esc_reason}"}
+                                {
+                                    "tool": "escalate_to_human",
+                                    "result_summary": f"auto:{esc_reason}",
+                                }
                             ],
-                        },
-                        order_notification=escalation_notification,
-                        escalated=True,
-                    ) if order_type == "rent_collection" else {
-                        "response_text": handoff_msg,
-                        "image_urls": [],
-                        "cards": [],
-                        "order_created": False,
-                        "order_cancelled": False,
-                        "order_data": None,
-                        "order_notification": "",
-                        "escalation_triggered": True,
-                        "escalation_notification": escalation_notification,
-                        "human_handoff": True,
-                        "send_agent_mode_buttons": "staff",
-                        "actions_taken": [
-                            {"tool": "escalate_to_human", "result_summary": f"auto:{esc_reason}"}
-                        ],
-                    }
+                        }
+                    )
 
             # ── Acknowledgement guard ──
             # "okay", "thanks", "cool", "👍" etc. are the customer closing the
@@ -3299,24 +3329,6 @@ class ConversationalAgentService:
                 "send_agent_mode_buttons": send_agent_mode_buttons if order_type != "rent_collection" else None,
                 "send_rent_buttons": send_agent_mode_buttons if order_type == "rent_collection" and send_agent_mode_buttons else None,
             }
-            if session_key and order_type not in ("rent_collection", "support"):
-                try:
-                    from .memory_summarizer import persist_ordering_turn_memory
-
-                    await persist_ordering_turn_memory(
-                        db,
-                        tenant_id=user.id,
-                        conversation_id=session_key,
-                        order_type=order_type,
-                        inbound_text=user_message,
-                        inbound_wamid=meta_message_id or None,
-                        outbound_text=final_text or None,
-                    )
-                except Exception as mem_err:
-                    logger.warning(
-                        "[CONV_AGENT] ordering memory persist failed: %s", mem_err
-                    )
-
             if order_type == "rent_collection":
                 return self._with_rent_landlord_fields(
                     result,
@@ -3324,7 +3336,7 @@ class ConversationalAgentService:
                     payment_received=payment_received,
                     escalated=escalation_triggered,
                 )
-            return result
+            return await self._finish_ordering_turn(result)
 
         except Exception as e:
             logger.error(f"[CONV_AGENT] Execute error: {e}", exc_info=True)
@@ -3333,6 +3345,8 @@ class ConversationalAgentService:
                 error_code="exception",
                 business_phone=business_config.get("business_phone", ""),
             )
+        finally:
+            self._ordering_turn_ctx = None
 
     def _detect_channel_platform(self, explicit_platform: Optional[str], session_key: str) -> str:
         """Resolve channel platform for formatting rules."""
@@ -5126,6 +5140,35 @@ This business accepts table reservations. A reservation is SEPARATE from orderin
             tenant_name=business_config.get("tenant_name", ""),
         )
 
+    async def _persist_ordering_turn_memory_from_ctx(
+        self, outbound_text: str | None
+    ) -> None:
+        ctx = getattr(self, "_ordering_turn_ctx", None)
+        if not ctx or ctx.get("persisted"):
+            return
+        try:
+            from .memory_summarizer import persist_ordering_turn_memory
+
+            await persist_ordering_turn_memory(
+                ctx["db"],
+                tenant_id=ctx["user"].id,
+                conversation_id=ctx["session_key"],
+                order_type=ctx["order_type"],
+                inbound_text=ctx["inbound_text"],
+                inbound_wamid=ctx["inbound_wamid"],
+                outbound_text=outbound_text,
+            )
+            ctx["persisted"] = True
+        except Exception as mem_err:
+            logger.warning(
+                "[CONV_AGENT] ordering memory persist failed: %s", mem_err
+            )
+
+    async def _finish_ordering_turn(self, result: Dict[str, Any]) -> Dict[str, Any]:
+        outbound = (result.get("response_text") or "").strip() or None
+        await self._persist_ordering_turn_memory_from_ctx(outbound)
+        return result
+
     async def _cart_fast_path_result(
         self,
         session_key: str,
@@ -5142,6 +5185,7 @@ This business accepts table reservations. A reservation is SEPARATE from orderin
         """
         if session_key and reply:
             await self._save_to_ccm(session_key, "assistant", reply)
+        await self._persist_ordering_turn_memory_from_ctx(reply or None)
         return {
             "response_text": reply,
             "image_urls": [],
