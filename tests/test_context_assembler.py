@@ -152,8 +152,9 @@ def test_trim_preserves_complete_turn_pairs():
 
 
 def test_omitted_old_chat_recorded_in_telemetry_keeps_newest_pair():
+    ancient_user_text = "ancient " * 40
     episodes = [
-        _episode(1, "user", "ancient " * 40, "wamid.omit1"),
+        _episode(1, "user", ancient_user_text, "wamid.omit1"),
         _episode(2, "assistant", "reply " * 40, "wamid.omit2"),
         _episode(3, "user", "recent", "wamid.keep1"),
         _episode(4, "assistant", "ok", "wamid.keep2"),
@@ -171,10 +172,13 @@ def test_omitted_old_chat_recorded_in_telemetry_keeps_newest_pair():
     )
     omitted = assembled.telemetry.omitted_episode_ids
     assert omitted, "old chat must be omitted under budget pressure"
-    assert "wamid.omit1" in omitted or "wamid.omit2" in omitted
+    assert "wamid.omit1" in omitted
+    assert "wamid.omit2" in omitted
     assert "wamid.keep1" not in omitted
     assert "wamid.keep2" not in omitted
     joined = "\n".join(m["content"] for m in assembled.messages)
+    assert ancient_user_text.strip() not in joined
+    assert ancient_user_text[:32] not in joined
     assert "recent" in joined
     assert "ok" in joined
 
