@@ -931,6 +931,7 @@ class ConversationalAgentService:
                     "order_type": order_type,
                     "inbound_text": user_message,
                     "inbound_wamid": meta_message_id or None,
+                    "outbound_text": None,
                     "persisted": False,
                 }
             customer_phone = business_config.get("customer_phone", "")
@@ -1004,27 +1005,9 @@ class ConversationalAgentService:
 
             if check_user_message_injection(user_message):
                 logger.warning("[CONV_AGENT] Blocked suspected prompt injection in user message")
-                return {
-                    "response_text": injection_safe_reply(business_name),
-                    "image_urls": [],
-                    "cards": [],
-                    "order_created": False,
-                    "order_cancelled": False,
-                    "order_data": None,
-                    "order_notification": "",
-                    "escalation_triggered": False,
-                    "escalation_notification": "",
-                    "human_handoff": False,
-                    "actions_taken": [{"tool": "guard", "result_summary": "injection_blocked"}],
-                }
-
-            if rails_on:
-                from .commerce_runtime.agent_wiring import away_reply_for_turn
-
-                away = await away_reply_for_turn(db, getattr(user, "id", None))
-                if away:
-                    return {
-                        "response_text": away,
+                return await self._return_ordering_execute(
+                    {
+                        "response_text": injection_safe_reply(business_name),
                         "image_urls": [],
                         "cards": [],
                         "order_created": False,
@@ -1034,8 +1017,34 @@ class ConversationalAgentService:
                         "escalation_triggered": False,
                         "escalation_notification": "",
                         "human_handoff": False,
-                        "actions_taken": [{"tool": "hours", "result_summary": "away"}],
+                        "actions_taken": [
+                            {"tool": "guard", "result_summary": "injection_blocked"}
+                        ],
                     }
+                )
+
+            if rails_on:
+                from .commerce_runtime.agent_wiring import away_reply_for_turn
+
+                away = await away_reply_for_turn(db, getattr(user, "id", None))
+                if away:
+                    return await self._return_ordering_execute(
+                        {
+                            "response_text": away,
+                            "image_urls": [],
+                            "cards": [],
+                            "order_created": False,
+                            "order_cancelled": False,
+                            "order_data": None,
+                            "order_notification": "",
+                            "escalation_triggered": False,
+                            "escalation_notification": "",
+                            "human_handoff": False,
+                            "actions_taken": [
+                                {"tool": "hours", "result_summary": "away"}
+                            ],
+                        }
+                    )
 
             supported_languages = self._parse_supported_languages(
                 business_config.get("supported_languages")
@@ -1073,21 +1082,32 @@ class ConversationalAgentService:
                         reply = rent_release_bot_message(lang, business_name)
                     else:
                         reply = agent_intelligence.get_release_bot_message(lang)
-                    return {
-                        "response_text": reply,
-                        "image_urls": [],
-                        "cards": [],
-                        "order_created": False,
-                        "order_cancelled": False,
-                        "order_data": None,
-                        "order_notification": "",
-                        "escalation_triggered": False,
-                        "escalation_notification": "",
-                        "human_handoff": False,
-                        "send_agent_mode_buttons": None if order_type == "rent_collection" else "assistant",
-                        "send_rent_buttons": "assistant" if order_type == "rent_collection" else None,
-                        "actions_taken": [{"tool": "handoff", "result_summary": "released_to_bot"}],
-                    }
+                    return await self._return_ordering_execute(
+                        {
+                            "response_text": reply,
+                            "image_urls": [],
+                            "cards": [],
+                            "order_created": False,
+                            "order_cancelled": False,
+                            "order_data": None,
+                            "order_notification": "",
+                            "escalation_triggered": False,
+                            "escalation_notification": "",
+                            "human_handoff": False,
+                            "send_agent_mode_buttons": (
+                                None if order_type == "rent_collection" else "assistant"
+                            ),
+                            "send_rent_buttons": (
+                                "assistant" if order_type == "rent_collection" else None
+                            ),
+                            "actions_taken": [
+                                {
+                                    "tool": "handoff",
+                                    "result_summary": "released_to_bot",
+                                }
+                            ],
+                        }
+                    )
 
                 lang_detection = agent_intelligence.detect_language(
                     user_message, supported=supported_languages
@@ -1636,7 +1656,7 @@ class ConversationalAgentService:
                     db=db,
                 )
                 if reservation_result is not None:
-                    return reservation_result
+                    return await self._return_ordering_execute(reservation_result)
 
             # ── Deterministic checkout (Phase 1): capture name/phone/delivery ──
             if session_key:
@@ -2822,8 +2842,12 @@ class ConversationalAgentService:
 
                 if response.error:
                     logger.error(f"[CONV_AGENT] LLM error: {response.error}")
-                    return self._fallback_response(
-                        business_name, error_code="llm_error", business_phone=business_phone
+                    return await self._return_ordering_execute(
+                        self._fallback_response(
+                            business_name,
+                            error_code="llm_error",
+                            business_phone=business_phone,
+                        )
                     )
 
                 # If no tool calls, we have the final response
@@ -2887,7 +2911,7 @@ class ConversationalAgentService:
                             payment_received=payment_received,
                             escalated=escalation_triggered,
                         )
-                    return result
+                    return await self._finish_ordering_turn(result)
 
                 # Process tool calls
                 # Add assistant message with tool calls to conversation
@@ -3340,12 +3364,23 @@ class ConversationalAgentService:
 
         except Exception as e:
             logger.error(f"[CONV_AGENT] Execute error: {e}", exc_info=True)
-            return self._fallback_response(
+            fallback = self._fallback_response(
                 business_config.get("business_name", "Our Business"),
                 error_code="exception",
                 business_phone=business_config.get("business_phone", ""),
             )
+            self._note_ordering_outbound(
+                (fallback.get("response_text") or "").strip() or None
+            )
+            return fallback
         finally:
+            try:
+                await self._flush_ordering_turn_memory_in_finally()
+            except Exception as flush_err:
+                logger.warning(
+                    "[CONV_AGENT] ordering memory finally flush failed: %s",
+                    flush_err,
+                )
             self._ordering_turn_ctx = None
 
     def _detect_channel_platform(self, explicit_platform: Optional[str], session_key: str) -> str:
@@ -5140,12 +5175,19 @@ This business accepts table reservations. A reservation is SEPARATE from orderin
             tenant_name=business_config.get("tenant_name", ""),
         )
 
-    async def _persist_ordering_turn_memory_from_ctx(
-        self, outbound_text: str | None
-    ) -> None:
+    def _note_ordering_outbound(self, outbound_text: str | None) -> None:
+        ctx = getattr(self, "_ordering_turn_ctx", None)
+        if not ctx:
+            return
+        text = (outbound_text or "").strip()
+        if text:
+            ctx["outbound_text"] = text
+
+    async def _flush_ordering_turn_memory_in_finally(self) -> None:
         ctx = getattr(self, "_ordering_turn_ctx", None)
         if not ctx or ctx.get("persisted"):
             return
+        outbound = ctx.get("outbound_text")
         try:
             from .memory_summarizer import persist_ordering_turn_memory
 
@@ -5156,7 +5198,7 @@ This business accepts table reservations. A reservation is SEPARATE from orderin
                 order_type=ctx["order_type"],
                 inbound_text=ctx["inbound_text"],
                 inbound_wamid=ctx["inbound_wamid"],
-                outbound_text=outbound_text,
+                outbound_text=outbound,
             )
             ctx["persisted"] = True
         except Exception as mem_err:
@@ -5164,9 +5206,14 @@ This business accepts table reservations. A reservation is SEPARATE from orderin
                 "[CONV_AGENT] ordering memory persist failed: %s", mem_err
             )
 
+    async def _return_ordering_execute(
+        self, result: Dict[str, Any]
+    ) -> Dict[str, Any]:
+        self._note_ordering_outbound(result.get("response_text"))
+        return result
+
     async def _finish_ordering_turn(self, result: Dict[str, Any]) -> Dict[str, Any]:
-        outbound = (result.get("response_text") or "").strip() or None
-        await self._persist_ordering_turn_memory_from_ctx(outbound)
+        self._note_ordering_outbound(result.get("response_text"))
         return result
 
     async def _cart_fast_path_result(
@@ -5185,7 +5232,7 @@ This business accepts table reservations. A reservation is SEPARATE from orderin
         """
         if session_key and reply:
             await self._save_to_ccm(session_key, "assistant", reply)
-        await self._persist_ordering_turn_memory_from_ctx(reply or None)
+        self._note_ordering_outbound(reply or None)
         return {
             "response_text": reply,
             "image_urls": [],

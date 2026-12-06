@@ -28,6 +28,23 @@ _FORBIDDEN_PATCH_KEYS = frozenset(
     }
 )
 
+_FORBIDDEN_AUTH_FIELD_KEYS = frozenset(
+    {
+        "payment_authorized",
+        "pay_authorized",
+        "authorized_to_pay",
+        "authorize_payment",
+        "place_order_authorized",
+        "authorized_to_place",
+        "can_place_order",
+        "order_authorized",
+        "place_order",
+        "submit_order",
+        "confirmed_payment",
+        "payment_confirmed",
+    }
+)
+
 _LlmConsolidate = Callable[..., Awaitable[dict[str, Any]]]
 
 
@@ -83,12 +100,22 @@ def _deep_merge_dict(base: dict[str, Any], patch: dict[str, Any]) -> dict[str, A
     return out
 
 
-def _corpus_from_episodes(episodes: list[EpisodicEvent]) -> str:
-    return "\n".join(_user_text(ev) for ev in episodes if _user_text(ev)).lower()
+def _inbound_customer_corpus(episodes: list[EpisodicEvent]) -> str:
+    """Only explicit inbound customer text — never prior snapshot JSON."""
+    return "\n".join(
+        _user_text(ev) for ev in episodes if ev.event_type == "inbound" and _user_text(ev)
+    ).lower()
 
 
-def _corpus_from_snapshot(snapshot: WorkingMemorySnapshot) -> str:
-    return snapshot.model_dump_json().lower()
+def _auth_related_field_key(key: str) -> bool:
+    normalized = (key or "").lower().replace("-", "_")
+    if normalized in _FORBIDDEN_AUTH_FIELD_KEYS:
+        return True
+    if "authoriz" in normalized and any(
+        part in normalized for part in ("pay", "place", "order")
+    ):
+        return True
+    return False
 
 
 def _numbers_in_corpus(corpus: str) -> set[str]:
@@ -120,13 +147,22 @@ def _value_grounded_in(value: Any, corpus: str) -> bool:
     return False
 
 
-def _value_allowed(
-    value: Any, *, episode_corpus: str, prior_corpus: str
-) -> bool:
-    combined = f"{episode_corpus}\n{prior_corpus}"
-    if _value_grounded_in(value, combined):
+def _value_allowed_in_episodes(value: Any, *, episode_corpus: str) -> bool:
+    return _value_grounded_in(value, episode_corpus)
+
+
+def _patch_is_effectively_empty(patch: dict[str, Any]) -> bool:
+    if not patch:
         return True
-    return _value_grounded_in(value, prior_corpus)
+    for value in patch.values():
+        if value is None:
+            continue
+        if isinstance(value, dict) and not value:
+            continue
+        if isinstance(value, list) and not value:
+            continue
+        return False
+    return True
 
 
 def _filter_grounded_patch(
@@ -134,9 +170,9 @@ def _filter_grounded_patch(
     episodes: list[EpisodicEvent],
     snapshot: WorkingMemorySnapshot,
 ) -> dict[str, Any]:
-    """Drop LLM fields not supported by episode text or the prior snapshot."""
-    episode_corpus = _corpus_from_episodes(episodes)
-    prior_corpus = _corpus_from_snapshot(snapshot)
+    """Drop LLM fields not explicitly grounded in inbound customer episode text."""
+    del snapshot  # prior snapshot is never grounding evidence for new LLM facts
+    episode_corpus = _inbound_customer_corpus(episodes)
     allowed: dict[str, Any] = {}
 
     for key, value in patch.items():
@@ -159,15 +195,24 @@ def _filter_grounded_patch(
                 ):
                     allowed[key] = pq
             continue
+        if key in ("active_task", "task_stage", "active_intent") and isinstance(value, str):
+            lower = value.lower()
+            if _auth_related_field_key(lower) or (
+                "place" in lower and "order" in lower
+            ):
+                continue
+            if _token_in_corpus(value, episode_corpus):
+                allowed[key] = value
+            continue
         if key in ("constraints", "entities", "explicit_preferences"):
             if not isinstance(value, dict):
                 continue
             kept: dict[str, Any] = {}
             for sub_key, sub_val in value.items():
-                if _value_allowed(
-                    sub_val,
-                    episode_corpus=episode_corpus,
-                    prior_corpus=prior_corpus,
+                if _auth_related_field_key(sub_key):
+                    continue
+                if _value_allowed_in_episodes(
+                    sub_val, episode_corpus=episode_corpus
                 ):
                     kept[sub_key] = sub_val
             if kept:
@@ -176,8 +221,10 @@ def _filter_grounded_patch(
         if key == "known_fields" and isinstance(value, dict):
             kept_fields: dict[str, Any] = {}
             for field, payload in value.items():
-                if not _value_allowed(
-                    payload, episode_corpus=episode_corpus, prior_corpus=prior_corpus
+                if _auth_related_field_key(field):
+                    continue
+                if not _value_allowed_in_episodes(
+                    payload, episode_corpus=episode_corpus
                 ):
                     continue
                 kept_fields[field] = payload
@@ -191,20 +238,16 @@ def _filter_grounded_patch(
             "selected_options",
             "rejected_options",
         ):
-            if isinstance(value, list) and _value_allowed(
-                value, episode_corpus=episode_corpus, prior_corpus=prior_corpus
+            if isinstance(value, list) and _value_allowed_in_episodes(
+                value, episode_corpus=episode_corpus
             ):
                 allowed[key] = value
             continue
         if isinstance(value, str):
-            if _token_in_corpus(value, episode_corpus) or _token_in_corpus(
-                value, prior_corpus
-            ):
+            if _token_in_corpus(value, episode_corpus):
                 allowed[key] = value
             continue
-        if _value_allowed(
-            value, episode_corpus=episode_corpus, prior_corpus=prior_corpus
-        ):
+        if _value_allowed_in_episodes(value, episode_corpus=episode_corpus):
             allowed[key] = value
 
     return allowed
@@ -421,6 +464,14 @@ async def consolidate_memory(
     try:
         raw_patch = await llm_consolidate(episodes=pending, snapshot=deterministic)
         patch = _filter_grounded_patch(raw_patch, pending, deterministic)
+        if _patch_is_effectively_empty(patch):
+            final = deterministic
+            final.last_processed_sequence = int(base.last_processed_sequence or 0)
+            return ConsolidationOutcome(
+                snapshot=final,
+                summarizer_ok=True,
+                compacted_through_sequence=None,
+            )
         final = _apply_patch(deterministic, patch)
         final.last_processed_sequence = compacted
         return ConsolidationOutcome(

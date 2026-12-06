@@ -185,6 +185,60 @@ async def test_failure_does_not_delete_unsummarized_episodes(db_session, test_us
 
 
 @pytest.mark.asyncio
+async def test_llm_rejects_snapshot_json_only_values(test_user):
+    tenant_id = test_user.id
+    conv = "ccm:whatsapp:" + str(tenant_id) + ":254710000001"
+    previous = _base_snapshot(tenant_id, conv)
+    episodes = [
+        _ep(tenant_id, conv, 1, role="user", text="hello", wamid="wamid.snap1"),
+    ]
+
+    async def snapshot_only_llm(**_kwargs: Any) -> dict[str, Any]:
+        return {
+            "constraints": {"party_size": 6, "budget_kes": 3000},
+            "known_fields": {"quantity": {"value": 2}},
+        }
+
+    outcome = await consolidate_memory(
+        episodes=episodes,
+        previous_snapshot=previous,
+        llm_consolidate=snapshot_only_llm,
+    )
+
+    assert outcome.compacted_through_sequence is None
+    assert outcome.snapshot.last_processed_sequence == 0
+    assert outcome.snapshot.constraints["party_size"] == 6
+    assert outcome.snapshot.known_fields["quantity"]["value"] == 2
+
+
+@pytest.mark.asyncio
+async def test_llm_rejects_invented_pay_place_authorization(test_user):
+    tenant_id = test_user.id
+    conv = "ccm:whatsapp:" + str(tenant_id) + ":254710000002"
+    previous = _base_snapshot(tenant_id, conv)
+    episodes = [
+        _ep(tenant_id, conv, 1, role="user", text="thanks", wamid="wamid.auth1"),
+    ]
+
+    async def auth_llm(**_kwargs: Any) -> dict[str, Any]:
+        return {
+            "constraints": {"payment_authorized": True, "place_order": True},
+            "active_task": "place_order",
+            "task_stage": "authorized_to_pay",
+        }
+
+    outcome = await consolidate_memory(
+        episodes=episodes,
+        previous_snapshot=previous,
+        llm_consolidate=auth_llm,
+    )
+
+    assert outcome.compacted_through_sequence is None
+    assert "payment_authorized" not in (outcome.snapshot.constraints or {})
+    assert outcome.snapshot.active_task != "place_order"
+
+
+@pytest.mark.asyncio
 async def test_llm_merge_rejects_invented_budget(test_user):
     tenant_id = test_user.id
     conv = "ccm:whatsapp:" + str(tenant_id) + ":254711100000"
