@@ -10,6 +10,8 @@ from __future__ import annotations
 import asyncio
 import logging
 import uuid
+import zlib
+from contextlib import asynccontextmanager
 from datetime import datetime
 from typing import Optional, Tuple
 from uuid import UUID
@@ -36,6 +38,57 @@ end
 """
 
 _ACTIVE_STATUSES = ("pending", "started", "failed")
+
+_process_fifo_locks: dict[str, asyncio.Lock] = {}
+_process_fifo_locks_guard = asyncio.Lock()
+
+
+def _db_uses_pg_advisory_lock(db: AsyncSession) -> bool:
+    bind = db.get_bind()
+    return bind is not None and bind.dialect.name == "postgresql"
+
+
+async def _get_process_fifo_lock(conversation_key_str: str) -> asyncio.Lock:
+    async with _process_fifo_locks_guard:
+        lock = _process_fifo_locks.get(conversation_key_str)
+        if lock is None:
+            lock = asyncio.Lock()
+            _process_fifo_locks[conversation_key_str] = lock
+        return lock
+
+
+async def _pg_conversation_xact_lock(
+    db: AsyncSession,
+    user_id,
+    phone_number_id: str,
+    sender_wa_id: str,
+) -> None:
+    from sqlalchemy import text
+
+    lock_key = zlib.crc32(
+        conversation_key(user_id, phone_number_id, sender_wa_id).encode()
+    ) & 0x7FFFFFFF
+    await db.execute(text("SELECT pg_advisory_xact_lock(:k)"), {"k": lock_key})
+
+
+@asynccontextmanager
+async def conversation_ordering_lock(
+    db: AsyncSession,
+    user_id,
+    phone_number_id: str,
+    sender_wa_id: str,
+):
+    """Serialize FIFO sequence/head checks (PG advisory lock; in-process lock on SQLite)."""
+    phone = (phone_number_id or "").strip()
+    sender = (sender_wa_id or "").strip()
+    ck = conversation_key(user_id, phone, sender)
+    if _db_uses_pg_advisory_lock(db):
+        await _pg_conversation_xact_lock(db, user_id, phone, sender)
+        yield
+    else:
+        lock = await _get_process_fifo_lock(ck)
+        async with lock:
+            yield
 
 
 def conversation_key(
@@ -247,28 +300,19 @@ async def next_conversation_sequence(
 ) -> int:
     """Allocate the next monotonic sequence for a conversation (DB authority)."""
     from ..models import ProcessedWebhookMessage
-    import zlib
 
-    lock_key = zlib.crc32(
-        conversation_key(user_id, phone_number_id, sender_wa_id).encode()
-    ) & 0x7FFFFFFF
-    from sqlalchemy import text
-
-    bind = db.get_bind()
-    if bind is not None and bind.dialect.name == "postgresql":
-        await db.execute(text("SELECT pg_advisory_xact_lock(:k)"), {"k": lock_key})
-
-    result = await db.execute(
-        select(func.coalesce(func.max(ProcessedWebhookMessage.conversation_sequence), 0)).where(
-            and_(
-                ProcessedWebhookMessage.user_id == user_id,
-                ProcessedWebhookMessage.phone_number_id == phone_number_id,
-                ProcessedWebhookMessage.sender_wa_id == sender_wa_id,
+    async with conversation_ordering_lock(db, user_id, phone_number_id, sender_wa_id):
+        result = await db.execute(
+            select(func.coalesce(func.max(ProcessedWebhookMessage.conversation_sequence), 0)).where(
+                and_(
+                    ProcessedWebhookMessage.user_id == user_id,
+                    ProcessedWebhookMessage.phone_number_id == phone_number_id,
+                    ProcessedWebhookMessage.sender_wa_id == sender_wa_id,
+                )
             )
         )
-    )
-    current = result.scalar_one() or 0
-    return int(current) + 1
+        current = result.scalar_one() or 0
+        return int(current) + 1
 
 
 def _conversation_filter(user_id, phone_number_id: str, sender_wa_id: str):
@@ -300,28 +344,14 @@ def _active_rows_need_sequence_reassignment(rows) -> bool:
         return False
     if any(r.conversation_sequence is None for r in rows):
         return True
-    seqs = [int(r.conversation_sequence) for r in rows]
+    seqs = sorted(int(r.conversation_sequence) for r in rows)
     if len(seqs) != len(set(seqs)):
         return True
-    expected = list(range(1, len(rows) + 1))
-    return seqs != expected
-
-
-async def _conversation_advisory_lock(
-    db: AsyncSession,
-    user_id,
-    phone_number_id: str,
-    sender_wa_id: str,
-) -> None:
-    import zlib
-    from sqlalchemy import text
-
-    lock_key = zlib.crc32(
-        conversation_key(user_id, phone_number_id, sender_wa_id).encode()
-    ) & 0x7FFFFFFF
-    bind = db.get_bind()
-    if bind is not None and bind.dialect.name == "postgresql":
-        await db.execute(text("SELECT pg_advisory_xact_lock(:k)"), {"k": lock_key})
+    # Remaining active tail keeps global numbers (e.g. 2,3 after 1 completed).
+    for i in range(1, len(seqs)):
+        if seqs[i] != seqs[i - 1] + 1:
+            return True
+    return False
 
 
 async def _load_active_conversation_rows(
@@ -361,13 +391,20 @@ async def reconcile_active_conversation_sequences(
         return None
 
     if _active_rows_need_sequence_reassignment(active_rows):
-        await _conversation_advisory_lock(db, user_id, phone_number_id, sender_wa_id)
         active_rows = await _load_active_conversation_rows(
             db, user_id, phone_number_id, sender_wa_id
         )
         target_seq: Optional[int] = None
-        for index, row in enumerate(active_rows, start=1):
-            new_seq = index
+        base_seq = 1
+        present = [
+            int(r.conversation_sequence)
+            for r in active_rows
+            if r.conversation_sequence is not None
+        ]
+        if present:
+            base_seq = min(present)
+        for index, row in enumerate(active_rows):
+            new_seq = base_seq + index
             if row.conversation_sequence != new_seq:
                 await db.execute(
                     update(ProcessedWebhookMessage)
@@ -515,29 +552,32 @@ async def evaluate_fifo_gate(
     if not auth_phone or not auth_sender:
         return FifoGateResult(proceed=False, reason="missing_inbound_event")
 
-    seq = await reconcile_active_conversation_sequences(
-        db,
-        user_id,
-        auth_phone,
-        auth_sender,
-        wa_message_id,
-    )
-    if seq is None:
-        return FifoGateResult(proceed=False, reason="sequence_unavailable")
-
-    if not await is_lowest_unprocessed_sequence(
-        db,
-        user_id,
-        auth_phone,
-        auth_sender,
-        sequence=seq,
-        wa_message_id=wa_message_id,
+    async with conversation_ordering_lock(
+        db, user_id, auth_phone, auth_sender
     ):
-        return FifoGateResult(proceed=False, reason="not_head_of_queue")
+        seq = await reconcile_active_conversation_sequences(
+            db,
+            user_id,
+            auth_phone,
+            auth_sender,
+            wa_message_id,
+        )
+        if seq is None:
+            return FifoGateResult(proceed=False, reason="sequence_unavailable")
 
-    ck = conversation_key(user_id, auth_phone, auth_sender)
-    if not await acquire_lease(ck, owner, ttl_seconds=ttl_seconds):
-        return FifoGateResult(proceed=False, reason="lease_unavailable")
+        if not await is_lowest_unprocessed_sequence(
+            db,
+            user_id,
+            auth_phone,
+            auth_sender,
+            sequence=seq,
+            wa_message_id=wa_message_id,
+        ):
+            return FifoGateResult(proceed=False, reason="not_head_of_queue")
+
+        ck = conversation_key(user_id, auth_phone, auth_sender)
+        if not await acquire_lease(ck, owner, ttl_seconds=ttl_seconds):
+            return FifoGateResult(proceed=False, reason="lease_unavailable")
 
     return FifoGateResult(proceed=True, reason="ok")
 
