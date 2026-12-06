@@ -101,6 +101,19 @@ def _build_session_key(platform: str, owner_user_id: str, sender_id: str) -> str
     return f"ccm:{platform}:{owner_user_id}:{sender_clean}"
 
 
+def _ordering_memory_preserve_raw(session: ConversationSession) -> bool:
+    """Ordering commerce turns keep raw CCM history when Layer B/C are enabled."""
+    try:
+        from ..config import settings
+
+        if not getattr(settings, "ORDERING_MEMORY_LIFECYCLE_ENABLED", True):
+            return False
+    except Exception:
+        return False
+    order_type = (session.metadata or {}).get("order_type") or "general"
+    return order_type not in ("support", "rent_collection")
+
+
 def _estimate_tokens(text: str) -> int:
     """Fast token estimation (~4 chars per token). Falls back from tiktoken."""
     try:
@@ -260,13 +273,13 @@ class ConversationContextManager:
         session.message_count += 1
         session.last_activity_at = time.time()
 
-        # Enforce sliding window
-        if len(session.messages) > CCM_MAX_MESSAGES * 2:
-            # Keep the most recent messages; optionally summarize dropped ones
+        # Enforce sliding window (ordering turns defer to Layer B/C — no silent truncate)
+        if len(session.messages) > CCM_MAX_MESSAGES * 2 and not _ordering_memory_preserve_raw(
+            session
+        ):
             if CCM_ENABLE_SUMMARIZATION and len(session.messages) > CCM_SUMMARY_THRESHOLD:
                 await self._summarize_old_messages(session)
             else:
-                # Simple truncation — keep last N messages
                 session.messages = session.messages[-CCM_MAX_MESSAGES:]
 
         # Persist to both stores
@@ -859,13 +872,17 @@ class ConversationContextManager:
                     f"[CCM] Summarized {len(old_msgs)} messages for {session.session_key}"
                 )
             else:
-                # Summarization failed — fall back to simple truncation
-                session.messages = recent_msgs
+                logger.warning(
+                    "[CCM] Summarization failed for %s — preserving raw messages",
+                    session.session_key,
+                )
 
         except Exception as e:
-            logger.warning(f"[CCM] Summarization failed for {session.session_key}: {e}")
-            # Fallback: just truncate
-            session.messages = session.messages[-CCM_MAX_MESSAGES:]
+            logger.warning(
+                "[CCM] Summarization failed for %s: %s — preserving raw messages",
+                session.session_key,
+                e,
+            )
 
 
 # ─── Module-level singleton ──────────────────────────────────────────────────

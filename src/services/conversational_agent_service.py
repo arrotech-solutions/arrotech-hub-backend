@@ -3299,6 +3299,24 @@ class ConversationalAgentService:
                 "send_agent_mode_buttons": send_agent_mode_buttons if order_type != "rent_collection" else None,
                 "send_rent_buttons": send_agent_mode_buttons if order_type == "rent_collection" and send_agent_mode_buttons else None,
             }
+            if session_key and order_type not in ("rent_collection", "support"):
+                try:
+                    from .memory_summarizer import persist_ordering_turn_memory
+
+                    await persist_ordering_turn_memory(
+                        db,
+                        tenant_id=user.id,
+                        conversation_id=session_key,
+                        order_type=order_type,
+                        inbound_text=user_message,
+                        inbound_wamid=meta_message_id or None,
+                        outbound_text=final_text or None,
+                    )
+                except Exception as mem_err:
+                    logger.warning(
+                        "[CONV_AGENT] ordering memory persist failed: %s", mem_err
+                    )
+
             if order_type == "rent_collection":
                 return self._with_rent_landlord_fields(
                     result,

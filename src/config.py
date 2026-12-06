@@ -316,6 +316,8 @@ class BaseConfig(BaseSettings):
     ORDERING_CONTEXT_TOKEN_BUDGET: int = 8000  # fallback for unknown models
     ORDERING_CONTEXT_TOKEN_SAFETY_MARGIN: float = 0.85
     ORDERING_CONTEXT_EPISODE_TAIL_LIMIT: int = 200
+    ORDERING_MEMORY_LIFECYCLE_ENABLED: bool = True
+    ORDERING_MEMORY_LLM_SUMMARIZE: bool = False
 
     # Conversational agent — escalation & multilingual
     AGENT_AUTO_ESCALATION_ENABLED: bool = True
