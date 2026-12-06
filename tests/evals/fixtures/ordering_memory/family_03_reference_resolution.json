@@ -1,0 +1,26 @@
+{
+  "id": "family_03_reference_resolution",
+  "phone": "254711000003",
+  "initial_snapshot": {
+    "sequence": 0,
+    "last_presented_choices": [
+      {"id": "opt-1", "label": "Chicken Pilau"},
+      {"id": "opt-2", "label": "Beef Stew"}
+    ],
+    "pending_question": {
+      "field": "main",
+      "options": ["Chicken Pilau", "Beef Stew"],
+      "asked_at": "2026-11-28T11:00:00Z"
+    },
+    "last_processed_sequence": 0
+  },
+  "turns": [],
+  "assemble": {
+    "current_message": "the second one",
+    "must_include": ["Beef Stew", "Chicken Pilau", "main"],
+    "token_budget": 800
+  },
+  "recall_checks": [
+    {"path": "last_presented_choices", "contains": "Beef Stew"}
+  ]
+}

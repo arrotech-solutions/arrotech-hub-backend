@@ -1,0 +1,35 @@
+{
+  "id": "family_07_long_context",
+  "phone": "254711000007",
+  "initial_snapshot": {
+    "sequence": 0,
+    "constraints": {"party_size": 6, "budget_kes": 3000},
+    "known_fields": {
+      "party_size": {"value": 6},
+      "budget_kes": {"value": 3000}
+    },
+    "last_processed_sequence": 0
+  },
+  "synthetic_turns": {
+    "count": 52,
+    "user_template": "filler turn {n} please",
+    "assistant_template": "ack {n}"
+  },
+  "turns": [
+    {
+      "inbound": "make it 8",
+      "inbound_wamid": "wamid.f07.final.u",
+      "outbound": "Party updated.",
+      "outbound_wamid": "wamid.f07.final.a"
+    }
+  ],
+  "expected": {
+    "snapshot": {
+      "constraints": {"party_size": 8, "budget_kes": 3000}
+    }
+  },
+  "recall_checks": [
+    {"path": "constraints.party_size", "equals": 8},
+    {"path": "constraints.budget_kes", "equals": 3000}
+  ]
+}

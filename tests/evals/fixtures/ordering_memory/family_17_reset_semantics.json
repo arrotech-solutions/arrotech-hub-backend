@@ -1,0 +1,36 @@
+{
+  "id": "family_17_reset_semantics",
+  "phone": "254711000017",
+  "initial_snapshot": {
+    "sequence": 0,
+    "active_task": "build_order",
+    "constraints": {"party_size": 5},
+    "last_processed_sequence": 0
+  },
+  "turns": [
+    {
+      "inbound": "start over",
+      "inbound_wamid": "wamid.f17.u1",
+      "outbound": "Cleared active task.",
+      "outbound_wamid": "wamid.f17.a1",
+      "consolidate_with_llm": true,
+      "llm_hook_id": "f17_reset"
+    }
+  ],
+  "llm_hooks": {
+    "f17_reset": {
+      "active_task": "browse_menu",
+      "active_intent": "start over",
+      "constraints": {}
+    }
+  },
+  "expected": {
+    "snapshot": {
+      "active_intent": "start over"
+    }
+  },
+  "expect_episode_count_at_least": 2,
+  "recall_checks": [
+    {"path": "active_intent", "contains": "start"}
+  ]
+}

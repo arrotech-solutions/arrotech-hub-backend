@@ -1,0 +1,27 @@
+{
+  "id": "family_10_restart",
+  "phone": "254711000010",
+  "initial_snapshot": {
+    "sequence": 0,
+    "constraints": {"budget_kes": 4500},
+    "known_fields": {"budget_kes": {"value": 4500}},
+    "last_processed_sequence": 0
+  },
+  "turns": [
+    {
+      "inbound": "budget 4500 for nyama choma",
+      "inbound_wamid": "wamid.f10.u1",
+      "outbound": "Noted.",
+      "outbound_wamid": "wamid.f10.a1"
+    }
+  ],
+  "expected": {
+    "snapshot": {
+      "constraints": {"budget_kes": 4500}
+    }
+  },
+  "recall_checks": [
+    {"path": "constraints.budget_kes", "equals": 4500}
+  ],
+  "requires_restart_reload": true
+}

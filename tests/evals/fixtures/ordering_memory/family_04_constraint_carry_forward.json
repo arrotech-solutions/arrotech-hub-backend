@@ -1,0 +1,36 @@
+{
+  "id": "family_04_constraint_carry_forward",
+  "phone": "254711000004",
+  "initial_snapshot": {
+    "sequence": 0,
+    "constraints": {"party_size": 6, "budget_kes": 3000},
+    "known_fields": {
+      "party_size": {"value": 6},
+      "budget_kes": {"value": 3000}
+    },
+    "last_processed_sequence": 0
+  },
+  "turns": [
+    {
+      "inbound": "Dinner for 6 budget 3000",
+      "inbound_wamid": "wamid.f04.u0",
+      "outbound": "Got it.",
+      "outbound_wamid": "wamid.f04.a0"
+    },
+    {
+      "inbound": "make it 8",
+      "inbound_wamid": "wamid.f04.u1",
+      "outbound": "Party of 8.",
+      "outbound_wamid": "wamid.f04.a1"
+    }
+  ],
+  "expected": {
+    "snapshot": {
+      "constraints": {"party_size": 8, "budget_kes": 3000}
+    }
+  },
+  "recall_checks": [
+    {"path": "constraints.party_size", "equals": 8},
+    {"path": "constraints.budget_kes", "equals": 3000}
+  ]
+}

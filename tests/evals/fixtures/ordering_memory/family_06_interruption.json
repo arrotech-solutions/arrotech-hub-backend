@@ -1,0 +1,34 @@
+{
+  "id": "family_06_interruption",
+  "phone": "254711000006",
+  "initial_snapshot": {
+    "sequence": 0,
+    "active_task": "build_order",
+    "constraints": {"party_size": 6, "budget_kes": 3000},
+    "known_fields": {"party_size": {"value": 6}},
+    "last_processed_sequence": 0
+  },
+  "turns": [
+    {
+      "inbound": "what time do you close?",
+      "inbound_wamid": "wamid.f06.u1",
+      "outbound": "We close at 10pm.",
+      "outbound_wamid": "wamid.f06.a1"
+    },
+    {
+      "inbound": "ok back to my dinner order",
+      "inbound_wamid": "wamid.f06.u2",
+      "outbound": "Still on your party of 6.",
+      "outbound_wamid": "wamid.f06.a2"
+    }
+  ],
+  "expected": {
+    "snapshot": {
+      "constraints": {"party_size": 6, "budget_kes": 3000}
+    }
+  },
+  "recall_checks": [
+    {"path": "constraints.party_size", "equals": 6},
+    {"path": "constraints.budget_kes", "equals": 3000}
+  ]
+}

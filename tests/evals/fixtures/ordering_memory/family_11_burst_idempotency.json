@@ -1,0 +1,34 @@
+{
+  "id": "family_11_burst_idempotency",
+  "phone": "254711000011",
+  "turns": [
+    {
+      "append_only": true,
+      "event_type": "inbound",
+      "text": "large",
+      "wamid": "wamid.f11.dup"
+    },
+    {
+      "append_only": true,
+      "event_type": "inbound",
+      "text": "large",
+      "wamid": "wamid.f11.dup"
+    },
+    {
+      "append_only": true,
+      "event_type": "inbound",
+      "text": "large",
+      "wamid": "wamid.f11.b"
+    },
+    {
+      "append_only": true,
+      "event_type": "inbound",
+      "text": "medium",
+      "wamid": "wamid.f11.a"
+    }
+  ],
+  "expected_episodes": {
+    "count": 3,
+    "wamids_in_order": ["wamid.f11.dup", "wamid.f11.b", "wamid.f11.a"]
+  }
+}
