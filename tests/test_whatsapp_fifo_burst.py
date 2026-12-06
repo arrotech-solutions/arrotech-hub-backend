@@ -95,21 +95,6 @@ async def test_burst_fifo_completes_in_sequence_order(
     process_starts: list[tuple[int, str]] = []
     start_lock = asyncio.Lock()
 
-    async def _agent(_user_id, _contact, message):
-        wamid = message.whatsapp_message_id
-        row = (
-            await db_session.execute(
-                select(ProcessedWebhookMessage).where(
-                    ProcessedWebhookMessage.whatsapp_message_id == wamid
-                )
-            )
-        ).scalar_one()
-        seq = int(row.conversation_sequence)
-        async with start_lock:
-            if not any(w == wamid for _, w in process_starts):
-                process_starts.append((seq, wamid))
-        await asyncio.sleep(0.06)
-
     maker = async_sessionmaker(
         async_engine,
         class_=AsyncSession,
@@ -117,6 +102,24 @@ async def test_burst_fifo_completes_in_sequence_order(
         autocommit=False,
         autoflush=False,
     )
+
+    async def _agent(_user_id, _contact, message):
+        wamid = message.whatsapp_message_id
+        # Background workers use their own sessions; never read FIFO rows on the
+        # shared db_session fixture (async session is not concurrency-safe).
+        async with maker() as sess:
+            row = (
+                await sess.execute(
+                    select(ProcessedWebhookMessage).where(
+                        ProcessedWebhookMessage.whatsapp_message_id == wamid
+                    )
+                )
+            ).scalar_one()
+            seq = int(row.conversation_sequence)
+        async with start_lock:
+            if not any(w == wamid for _, w in process_starts):
+                process_starts.append((seq, wamid))
+        await asyncio.sleep(0.06)
     with patch(
         "src.routers.whatsapp_webhook.get_session_maker",
         return_value=maker,
@@ -138,13 +141,14 @@ async def test_burst_fifo_completes_in_sequence_order(
             )
         )
         for _ in range(600):
-            rows = (
-                await db_session.execute(
-                    select(ProcessedWebhookMessage).where(
-                        ProcessedWebhookMessage.whatsapp_message_id.in_(wamids)
+            async with maker() as sess:
+                rows = (
+                    await sess.execute(
+                        select(ProcessedWebhookMessage).where(
+                            ProcessedWebhookMessage.whatsapp_message_id.in_(wamids)
+                        )
                     )
-                )
-            ).scalars().all()
+                ).scalars().all()
             if rows and all(r.processing_status == "completed" for r in rows):
                 break
             await asyncio.sleep(0.02)
@@ -157,13 +161,14 @@ async def test_burst_fifo_completes_in_sequence_order(
     assert len(process_starts) == 3
     assert [seq for seq, _ in process_starts] == [1, 2, 3]
 
-    rows = (
-        await db_session.execute(
-            select(ProcessedWebhookMessage)
-            .where(ProcessedWebhookMessage.whatsapp_message_id.in_(wamids))
-            .order_by(ProcessedWebhookMessage.completed_at.asc())
-        )
-    ).scalars().all()
+    async with maker() as sess:
+        rows = (
+            await sess.execute(
+                select(ProcessedWebhookMessage)
+                .where(ProcessedWebhookMessage.whatsapp_message_id.in_(wamids))
+                .order_by(ProcessedWebhookMessage.completed_at.asc())
+            )
+        ).scalars().all()
     assert [int(r.conversation_sequence) for r in rows] == [1, 2, 3]
 
 
